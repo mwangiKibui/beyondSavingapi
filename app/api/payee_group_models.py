@@ -70,6 +70,10 @@ class GroupSuggestion(BaseModel):
     # reason gets created on approval.
     kind: Literal["category", "transfer"] = "category"
     transfer_reason_id: UUID | None = None
+    # ab-347: a transfer's other side - one of the user's accounts (their
+    # own M-Pesa number on the row).
+    other_account_id: UUID | None = None
+    other_account_name: str | None = None
 
 
 class PayeeGroup(BaseModel):

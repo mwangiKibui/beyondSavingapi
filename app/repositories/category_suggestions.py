@@ -10,6 +10,8 @@ import re
 
 import asyncpg
 
+from app.services.merchant_keys import phone_tail
+
 
 async def get_import_for_preview(pool: asyncpg.Pool, *, import_id: UUID, user_id: UUID) -> dict | None:
     # Scoped through accounts.user_id, like every other import read, so a
@@ -195,13 +197,17 @@ async def get_owner(pool: asyncpg.Pool, *, user_id: UUID) -> dict:
     """The user's own name and account numbers (digits only), to spot
     money in they sent themselves (ab-285). Used in memory only."""
     user = await pool.fetchrow("SELECT first_name, last_name FROM users WHERE id = $1", user_id)
-    numbers = await pool.fetch("SELECT id, account_number FROM accounts WHERE user_id = $1", user_id)
+    numbers = await pool.fetch("SELECT id, nickname, account_number, account_type FROM accounts WHERE user_id = $1", user_id)
     digits = {r["id"]: re.sub(r"\D", "", r["account_number"] or "") for r in numbers}
+    mpesa = {r["id"]: phone_tail(r["account_number"]) for r in numbers if r["account_type"] == "mobile_money"}
     return {
         "first_name": user["first_name"] if user else None,
         "last_name": user["last_name"] if user else None,
         # {account id: digits}, so a row's own account can be left out (ab-339).
         "account_numbers": {aid: n for aid, n in digits.items() if n},
+        # ab-347: {M-Pesa account id: its number's last 9 digits}.
+        "mpesa_numbers": {aid: n for aid, n in mpesa.items() if n},
+        "account_names": {r["id"]: r["nickname"] for r in numbers},
     }
 
 

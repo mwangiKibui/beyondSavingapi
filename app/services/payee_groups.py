@@ -105,7 +105,9 @@ def other_side(row: dict) -> str | None:
 
 def _suggestion_id(s: dict) -> tuple:
     # A Funds transfer (ab-285) never merges with a category of the same name.
-    return (s.get("kind", "category"), s["category_id"], s["category_name"].strip().lower())
+    # ab-347: a transfer to another of the user's accounts is its own choice.
+    return (s.get("kind", "category"), s["category_id"], s["category_name"].strip().lower(),
+            s.get("other_account_id"))
 
 
 def group_suggestion(suggestions: list[dict | None]) -> dict | None:

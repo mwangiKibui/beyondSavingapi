@@ -174,6 +174,24 @@ _MASKED_PHONE = re.compile(r"(?<![\d*])(\+?254|0)([17]\d{0,5})([*X•]{2,})(\d{1
 _PERSON_FILLER = {"TO", "FROM", "BY", "-"}
 
 
+def phone_numbers(text: str | None) -> set[str]:
+    """ab-347: the last 9 digits of every full Kenyan mobile number in the
+    text (07…, 01…, 2547…, +254 7…). Masked numbers never count."""
+    spaced = _PACKED.sub(" ", text or "")
+    return {m.group(1) for m in _FULL_PHONE.finditer(spaced)}
+
+
+def phone_tail(number: str | None) -> str | None:
+    """ab-347: a saved number's last 9 digits when it's a Kenyan mobile
+    number however it was typed (7…, 07…, 2547…, +254 7…), else None."""
+    digits = re.sub(r"\D", "", number or "")
+    if len(digits) < 9 or digits[-9] not in "17":
+        return None
+    if len(digits) > 9 and digits[:-9] not in ("0", "254"):
+        return None
+    return digits[-9:]
+
+
 def _find_phone(text: str) -> tuple[str, str] | None:
     """(identity, the number as printed) for the first phone number in text."""
     if m := _FULL_PHONE.search(text):
