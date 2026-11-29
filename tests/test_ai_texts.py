@@ -253,7 +253,7 @@ async def test_the_job_asks_this_users_missing_texts_and_saves_them_for_them_onl
 async def test_a_lookup_that_missed_some_answers_may_run_again_soon(monkeypatch):
     """Two texts asked, one batch answered: the review can queue the rest
     in minutes, not hours."""
-    monkeypatch.setattr(ai_category_job, "_run", AsyncMock(return_value="partial"))
+    monkeypatch.setattr(ai_category_job, "_run", AsyncMock(return_value=("partial", False)))
     clear = AsyncMock()
     monkeypatch.setattr(ai_category_job.ai_categories, "_clear_pending", clear)
     iid = uuid4()

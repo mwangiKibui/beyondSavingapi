@@ -41,6 +41,7 @@ from app.core.queues import (
     AI_DONE_TTL_SECONDS,
     AI_PENDING_KEY,
     AI_PENDING_TTL_SECONDS,
+    AI_ROUND_KEY,
 )
 from app.repositories import ai_categories as repo
 from app.repositories.transfer_reasons import get_user_transfer_reasons
@@ -536,6 +537,7 @@ async def begin_lookup(import_id: UUID) -> bool:
 
         redis = get_redis()
         await redis.delete(AI_DONE_KEY.format(import_id=import_id))
+        await redis.delete(AI_ROUND_KEY.format(import_id=import_id))
         await redis.set(AI_PENDING_KEY.format(import_id=import_id), "", ex=AI_PENDING_TTL_SECONDS)
         return True
     except Exception:
@@ -570,10 +572,43 @@ async def queue_lookup(import_id: UUID, *, fresh: bool = False, begun: bool = Fa
                 return False
             if not await redis.set(AI_PENDING_KEY.format(import_id=import_id), "", nx=True, ex=AI_PENDING_TTL_SECONDS):
                 return False
+            await redis.delete(AI_ROUND_KEY.format(import_id=import_id))
         await redis.lpush(AI_CATEGORY_JOBS_QUEUE, str(import_id))
         return True
     except Exception:
         logger.error("Queuing the AI category lookup for import %s failed", import_id, exc_info=True)
+        return False
+
+
+# A lookup asks at most MAX_NAMES_PER_JOB names (and as many descriptions)
+# per round, then queues the next round behind other imports' jobs - up to
+# this many rounds before the rest wait for the user's Retry.
+MAX_LOOKUP_ROUNDS = 10
+
+
+async def chain_lookup(import_id: UUID) -> bool:
+    """Queues the next round of a running lookup whose round just ended
+    with names still unasked. Keeps the pending flag up (so the import
+    stays "running") and returns False at the round cap or on any error,
+    when the caller finishes the lookup as usual. Never raises."""
+    try:
+        from app.core.redis import get_redis
+
+        redis = get_redis()
+        rounds_key = AI_ROUND_KEY.format(import_id=import_id)
+        finished = await redis.incr(rounds_key)
+        await redis.expire(rounds_key, AI_PENDING_TTL_SECONDS)
+        if finished >= MAX_LOOKUP_ROUNDS:
+            logger.info("Import %s: AI lookup stopped after %d rounds", import_id, finished)
+            return False
+        pending = AI_PENDING_KEY.format(import_id=import_id)
+        if not await redis.expire(pending, AI_PENDING_TTL_SECONDS):
+            await redis.set(pending, "", ex=AI_PENDING_TTL_SECONDS)
+        await redis.lpush(AI_CATEGORY_JOBS_QUEUE, str(import_id))
+        logger.info("Import %s: AI lookup round %d queued", import_id, finished + 1)
+        return True
+    except Exception:
+        logger.error("Queuing the next AI lookup round for import %s failed", import_id, exc_info=True)
         return False
 
 
