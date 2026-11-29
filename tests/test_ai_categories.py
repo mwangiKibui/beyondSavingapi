@@ -336,6 +336,13 @@ class FakeRedis:
     async def lpush(self, queue, value):
         self.queue.append((queue, value))
 
+    async def incr(self, key):
+        self.store[key] = str(int(self.store.get(key) or 0) + 1)
+        return int(self.store[key])
+
+    async def expire(self, key, seconds):
+        return int(key in self.store)
+
 
 @pytest.fixture
 def fake_redis(monkeypatch):
@@ -495,3 +502,102 @@ async def test_ab346_user_map_keeps_earlier_mappings_after_the_category_list_cha
     assert params == [user, "new-list"]
     assert "categories_hash = $2" not in sql.split("WHERE")[1].split("ORDER BY")[0]
     assert "(categories_hash = $2) DESC, created_at DESC" in sql
+
+
+# --- auto-chained rounds -------------------------------------------------------
+
+
+def chain_job(monkeypatch, *, names: int, answered: int):
+    """A job over `names` business payees, none answered yet, with the
+    per-round cap at 1 so a second name is left for the next round."""
+    iid = uuid4()
+    record = {"id": iid, "account_id": uuid4(), "period_start": None, "period_end": None,
+              "provider": "Co-operative Bank", "user_id": uuid4()}
+    rows = [{"id": uuid4(), "direction": "out", "description": f"SHOP {chr(65 + i)} STORES"} for i in range(names)]
+    monkeypatch.setattr(ai_categories, "MAX_NAMES_PER_JOB", 1)
+    monkeypatch.setattr(ai_category_job.repo, "get_import_for_lookup", AsyncMock(return_value=record))
+    monkeypatch.setattr(ai_category_job, "get_import_rows", AsyncMock(return_value=rows))
+    monkeypatch.setattr(ai_category_job, "get_directory", AsyncMock())
+    monkeypatch.setattr(ai_category_job, "learned_name_lookups", lambda *a: [])
+    monkeypatch.setattr(ai_category_job, "get_learned_names", AsyncMock(return_value={}))
+    monkeypatch.setattr(ai_category_job, "apply_learned_names", lambda rows, keys, *a: keys)
+    monkeypatch.setattr(ai_category_job.repo, "get_answers", AsyncMock(return_value={}))
+    monkeypatch.setattr(ai_category_job.ai_categories, "answer_names", AsyncMock(return_value=answered))
+    monkeypatch.setattr(ai_category_job, "get_user_categories", AsyncMock(return_value=[]))
+    monkeypatch.setattr(ai_category_job.ai_categories, "map_for_user", AsyncMock(return_value=0))
+    return iid
+
+
+async def test_another_round_is_queued_while_names_remain_and_answers_came_back(monkeypatch, fake_redis):
+    iid = chain_job(monkeypatch, names=2, answered=1)
+    await ai_categories.begin_lookup(iid)
+
+    await ai_category_job.run_lookup(object(), iid)
+
+    assert fake_redis.queue == [("ai_category_jobs", str(iid))]
+    # The next round is on its way: still running, not done.
+    assert await ai_categories.lookup_status(iid) == {"state": "running", "payees": 1}
+    assert f"ai_category_done:{iid}" not in fake_redis.store
+
+
+async def test_no_round_is_queued_when_nothing_remains(monkeypatch, fake_redis):
+    iid = chain_job(monkeypatch, names=1, answered=1)
+    await ai_categories.begin_lookup(iid)
+
+    await ai_category_job.run_lookup(object(), iid)
+
+    assert fake_redis.queue == []
+    assert await ai_categories.lookup_status(iid) == {"state": None, "payees": None}
+
+
+async def test_no_round_is_queued_after_a_round_with_no_answers(monkeypatch, fake_redis):
+    iid = chain_job(monkeypatch, names=2, answered=0)
+    await ai_categories.begin_lookup(iid)
+
+    await ai_category_job.run_lookup(object(), iid)
+
+    assert fake_redis.queue == []
+    assert await ai_categories.lookup_status(iid) == {"state": "failed", "payees": None}
+
+
+async def test_a_lookup_runs_at_most_ten_rounds(monkeypatch, fake_redis):
+    iid = chain_job(monkeypatch, names=2, answered=1)  # never runs out: always one more
+    await ai_categories.begin_lookup(iid)
+    rounds = 0
+    while True:
+        rounds += 1
+        await ai_category_job.run_lookup(object(), iid)
+        if not fake_redis.queue:
+            break
+        fake_redis.queue.pop()
+        assert rounds < 20
+    assert rounds == ai_categories.MAX_LOOKUP_ROUNDS == 10
+    assert await ai_categories.lookup_status(iid) == {"state": None, "payees": None}
+
+
+async def test_a_fresh_lookup_or_retry_starts_counting_rounds_again(monkeypatch, fake_redis):
+    iid = uuid4()
+    rounds = f"ai_category_round:{iid}"
+    fake_redis.store[rounds] = "9"
+    await ai_categories._clear_pending(iid)
+    assert await ai_categories.queue_lookup(iid, fresh=True) is True  # the user's Retry
+    assert rounds not in fake_redis.store
+    await ai_categories._clear_pending(iid)
+    fake_redis.store[rounds] = "9"
+    assert await ai_categories.begin_lookup(iid) is True  # a new upload
+    assert rounds not in fake_redis.store
+
+
+async def test_a_chained_round_is_skipped_when_redis_fails(monkeypatch, fake_redis):
+    iid = chain_job(monkeypatch, names=2, answered=1)
+    await ai_categories.begin_lookup(iid)
+
+    async def broken(key):
+        raise ConnectionError("redis down")
+
+    monkeypatch.setattr(fake_redis, "incr", broken)
+
+    await ai_category_job.run_lookup(object(), iid)  # never raises
+
+    assert fake_redis.queue == []
+    assert await ai_categories.lookup_status(iid) == {"state": None, "payees": None}

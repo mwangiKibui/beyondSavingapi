@@ -13,3 +13,7 @@ AI_PENDING_TTL_SECONDS = 600
 # again straight away (names it couldn't answer wait for this to expire).
 AI_DONE_KEY = "ai_category_done:{import_id}"
 AI_DONE_TTL_SECONDS = 6 * 3600
+# How many rounds the current lookup has chained (each asks the next
+# MAX_NAMES_PER_JOB names); kept as long as the pending flag, cleared when a
+# new lookup or the user's Retry starts one.
+AI_ROUND_KEY = "ai_category_round:{import_id}"
