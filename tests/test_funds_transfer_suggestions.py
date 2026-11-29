@@ -160,3 +160,62 @@ def test_a_group_reports_its_transfer_reason_when_every_row_agrees():
     rows[1]["transfer_reason_id"], rows[1]["transfer_reason_name"] = FAMILY_IN["id"], "From family"
     [group] = build_groups(rows, keys=keys)
     assert group["transfer_reason_id"] is None
+
+
+# --- ab-347: the user's own M-Pesa number -----------------------------------------
+
+MPESA = uuid4()
+COOP = uuid4()
+OWNER_MPESA = {**OWNER, "mpesa_numbers": {MPESA: "712345678"}, "account_names": {MPESA: "My M-Pesa"}}
+
+
+def on(text, *, direction="out", account_id=COOP):
+    return {**txn(text, direction=direction), "account_id": account_id}
+
+
+@pytest.mark.parametrize("text, direction", [
+    ("TRANSFER TO M-PESA 254712345678", "out"),
+    ("TRANSFER TO M-PESA 0712345678", "out"),
+    ("Sent to +254 712345678 via app", "out"),
+    ("~254712345678~SELF~", "out"),
+    ("FROM M-PESA 254712345678", "in"),
+])
+def test_ab347_money_to_or_from_my_own_mpesa_number_is_between_my_accounts(text, direction):
+    s = suggest(on(text, direction=direction), owner=OWNER_MPESA, provider="Co-operative Bank")
+    assert (s["kind"], s["source"], s["transfer_reason_id"]) == ("transfer", "own_account", BETWEEN["id"])
+    assert (s["other_account_id"], s["other_account_name"]) == (MPESA, "My M-Pesa")
+
+
+@pytest.mark.parametrize("text", [
+    "TRANSFER TO M-PESA 254712345679",  # a different number
+    "TRANSFER TO M-PESA 254712***678",  # masked
+    "TRANSFER TO M-PESA 9254712345678",  # part of a longer number
+])
+def test_ab347_other_or_masked_numbers_dont_match(text):
+    s = suggest(on(text), owner=OWNER_MPESA, provider="Co-operative Bank")
+    assert s is None or s["source"] != "own_account"
+
+
+def test_ab347_the_rows_own_mpesa_account_is_not_a_transfer():
+    s = suggest(on("Customer Transfer to 254712345678 - SELF", account_id=MPESA), owner=OWNER_MPESA,
+                provider="M-Pesa")
+    assert s is None or s["source"] != "own_account"
+
+
+def test_ab347_a_remembered_choice_for_the_number_still_wins():
+    r = on("TRANSFER TO M-PESA 254712345678")
+    key = extract_keys([r], provider="Co-operative Bank", secret=SECRET)[r["id"]]
+    from app.services.category_suggestions import rule_key
+    kind, value, provider = rule_key(key, Directory.from_rows([], blocked=[]))
+    rule = {"key_kind": kind, "key_value": value, "provider": provider,
+            "account_hash": key.account_hash, "direction": "out", "category_id": None,
+            "transfer_reason_id": SAVINGS_OUT["id"], "label": None, "user_entered_paybill": None,
+            "times_used": 2, "avg_amount": None}
+    s = suggest(r, rules=[rule], owner=OWNER_MPESA, provider="Co-operative Bank")
+    assert (s["source"], s["transfer_reason_id"]) == ("your_rule", SAVINGS_OUT["id"])
+
+
+def test_ab347_money_in_by_name_is_unchanged_and_carries_no_account():
+    s = suggest(txn("deposit kamau wanjiru"), owner=OWNER_MPESA, provider="M-Pesa")
+    assert s["source"] == "own_account" and s.get("other_account_id") is None
+

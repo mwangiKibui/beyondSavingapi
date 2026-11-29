@@ -617,8 +617,12 @@ def _split_by_suggestion(groups: list[ApplyGroup], group_keys: list[str], previe
             # Only the group's main category becomes the payee's default;
             # the others learn as line choices (no forced top, no vote).
             minority = len(split) > 1 and sid != main
+            # ab-347: the suggestion's other account, unless one was given.
+            other = s.get("other_account_id")
+            given = g.other_account_id is not None or g.new_account is not None or g.someone_else_name
             out_groups.append(replace(g, transaction_ids=ids, suggestion=s, per_line=g.per_line or minority,
-                                      learn_softly=minority))
+                                      learn_softly=minority,
+                                      **({"other_account_id": other} if other and not given else {})))
             out_keys.append(gk)
     return out_groups, out_keys
 

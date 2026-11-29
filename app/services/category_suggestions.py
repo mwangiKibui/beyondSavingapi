@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from app.services.ai_categories import with_ai
-from app.services.merchant_keys import RowKey, extract_key, person_display
+from app.services.merchant_keys import RowKey, extract_key, person_display, phone_numbers
 
 if TYPE_CHECKING:
     from app.services.ai_categories import AiContext
@@ -577,6 +577,16 @@ def build_preview_rows(
                 if category and category["type"] == wanted_type:
                     suggestion = _existing(category, "this_statement")
 
+        # ab-347: money to or from one of the user's own M-Pesa numbers, in
+        # either direction - Between my accounts, with that account as the
+        # other side. Suggested only.
+        if suggestion is None and owner:
+            own_mpesa = _own_mpesa(row["description"], owner, row.get("account_id"))
+            if own_mpesa is not None:
+                suggestion = {**_transfer_named(BETWEEN_MY_ACCOUNTS, reasons_by_name, "own_account"),
+                              "other_account_id": own_mpesa,
+                              "other_account_name": (owner.get("account_names") or {}).get(own_mpesa)}
+
         # ab-285: money in sent by the user themselves (their own name, or
         # one of their account numbers) - a Funds transfer, suggested only.
         if suggestion is None and direction == "in" and owner and _from_owner(
@@ -722,6 +732,18 @@ def _transfer_named(name: str, reasons_by_name: dict, source: str) -> dict:
 
 
 _DIGITS = re.compile(r"\d+")
+
+
+def _own_mpesa(description: str | None, owner: dict, account_id: UUID | None = None) -> UUID | None:
+    """ab-347: the user's M-Pesa account whose number (last 9 digits) is in
+    the description - never the row's own account."""
+    found = phone_numbers(description)
+    if not found:
+        return None
+    for aid, tail in (owner.get("mpesa_numbers") or {}).items():
+        if aid != account_id and tail in found:
+            return aid
+    return None
 
 
 def _from_owner(description: str | None, owner: dict, account_id: UUID | None = None) -> bool:

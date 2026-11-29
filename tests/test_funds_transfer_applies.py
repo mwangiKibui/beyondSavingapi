@@ -237,6 +237,36 @@ async def test_approving_a_suggested_transfer_creates_the_reason_if_needed(db, m
     db["create_categories"].assert_not_awaited()
 
 
+async def test_ab347_approving_an_own_mpesa_suggestion_sets_that_account(db, monkeypatch):
+    mpesa = account()
+    db["get_account"].return_value = mpesa
+    a = row("TRANSFER TO M-PESA 254712345678", direction="out")
+    suggestion = {"kind": "transfer", "transfer_reason_id": BETWEEN["id"], "category_id": None,
+                  "category_name": "Between my accounts", "is_new_category": False, "source": "own_account",
+                  "merchant_name": None, "other_account_id": mpesa["id"]}
+    monkeypatch.setattr("app.services.category_applies.build_preview_rows",
+                        lambda rows, **kw: [{"transaction_id": r["id"], "suggestion": suggestion} for r in rows])
+    result = await run(db, [a], [ApplyGroup(transaction_ids=[a["id"]], use_suggestion=True)])
+
+    assert db["get_account"].await_args.kwargs == {"account_id": mpesa["id"], "user_id": USER}
+    assert db["insert_applied_allocations"].await_args.kwargs["source_account_id"] == mpesa["id"]
+    assert result.groups[0]["other_account_id"] == mpesa["id"]
+
+
+async def test_ab347_an_other_side_given_with_the_approval_wins(db, monkeypatch):
+    mine = account()
+    db["get_account"].return_value = mine
+    a = row("TRANSFER TO M-PESA 254712345678", direction="out")
+    suggestion = {"kind": "transfer", "transfer_reason_id": BETWEEN["id"], "category_id": None,
+                  "category_name": "Between my accounts", "is_new_category": False, "source": "own_account",
+                  "merchant_name": None, "other_account_id": uuid4()}
+    monkeypatch.setattr("app.services.category_applies.build_preview_rows",
+                        lambda rows, **kw: [{"transaction_id": r["id"], "suggestion": suggestion} for r in rows])
+    await run(db, [a], [ApplyGroup(transaction_ids=[a["id"]], use_suggestion=True, other_account_id=mine["id"])])
+
+    assert db["get_account"].await_args.kwargs["account_id"] == mine["id"]
+
+
 # --- earlier rows -----------------------------------------------------------------
 
 
