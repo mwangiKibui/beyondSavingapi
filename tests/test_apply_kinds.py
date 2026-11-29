@@ -145,6 +145,8 @@ ENTRY = {GROCERIES["id"]: "general", SALARY["id"]: "general", LOAN["id"]: "loan_
     ({"direction": "out", "transfer_reason_id": uuid4()}, "transfer"),
     ({"direction": "in", "handled_as": "saving", "apply_id": uuid4()}, "saving"),
     ({"direction": "in", "handled_as": "loan", "apply_id": uuid4()}, "borrowed"),
+    ({"direction": "out", "apply_id": uuid4()}, "none"),
+    ({"direction": "in", "apply_id": uuid4()}, "none"),
 ])
 def test_row_type(fields, expected):
     assert row_type(fields, category_types=TYPES, category_entry_types=ENTRY) == expected
@@ -176,3 +178,51 @@ def test_a_review_line_carries_its_account_and_sub_ledger():
               "sub_ledger_role": "spending", "other_side": None}
     line = GroupRow.model_fields
     assert set(fields) <= set(line)
+
+
+# --- ab-346: No allocation ------------------------------------------------------
+
+@pytest.mark.parametrize("direction", ["out", "in"])
+async def test_no_allocation_files_the_rows_with_nothing_and_learns_nothing(db, direction):
+    r = row("Customer Transfer to 0700000000", direction=direction, amount=1500)
+    # Remember is ignored: nothing was affirmed.
+    result = await run(db, [r], [group(r, kind="none", remember=True)])
+
+    apply = db["insert_apply"].await_args.kwargs
+    assert (apply["kind"], apply["category_id"], apply["transfer_reason_id"], apply["remember"]) == (
+        "none", None, None, False)
+    alloc = db["insert_applied_allocations"].await_args.kwargs
+    assert (alloc["category_id"], alloc["transfer_reason_id"], alloc["amounts"]) == (None, None, [1500.0])
+    assert result.groups[0]["kind"] == "none"
+    assert result.groups[0]["remember"] is False
+    assert result.plan.category_ids == []  # never a budget alert
+    for learner in ("set_preferred_rules", "learn_rules", "upsert_merchant_votes", "upsert_number_votes",
+                    "save_keyword_choices", "set_rows_handled"):
+        db[learner].assert_not_awaited()
+
+
+@pytest.mark.parametrize("extra", [
+    {"category_id": GROCERIES["id"]},
+    {"new_category_name": "Fuel"},
+    {"transfer_reason_id": uuid4()},
+    {"someone_else_name": "Someone"},
+])
+async def test_no_allocation_takes_nothing_else(db, extra):
+    r = row("Customer Transfer to 0700000000")
+    with pytest.raises(AllocationRejected, match="No allocation takes no category"):
+        await run(db, [r], [group(r, kind="none", **extra)])
+
+
+async def test_no_allocation_undoes_like_any_choice(db):
+    r = row("Customer Transfer to 0700000000")
+    db["lock_apply"].return_value = {"undone_at": None, "kind": "none", "remember": False,
+                                     "transfer_reason_id": None, "snapshot": {}}
+    db["delete_apply_allocations"].return_value = [r["id"]]
+    assert await undo_apply(object(), user_id=USER, apply_id=uuid4()) == [r["id"]]
+    db["set_rows_handled"].assert_not_awaited()
+    db["restore_snapshot"].assert_not_awaited()
+
+
+def test_no_allocation_needs_no_target_in_the_request():
+    from app.api.category_applies import ApplyGroupRequest, check_choice
+    check_choice(ApplyGroupRequest(transaction_ids=[uuid4()], kind="none"))  # no 422

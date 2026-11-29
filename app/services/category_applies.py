@@ -146,7 +146,10 @@ class _Target:
     id: UUID
 
 
-KINDS = ("expense", "income", "refund", "transfer", "saving", "borrowed", "loan_repayment")
+KINDS = ("expense", "income", "refund", "transfer", "saving", "borrowed", "loan_repayment", "none")
+# ab-346: "No allocation" - seen, filed with no category or reason. Nothing
+# was affirmed, so nothing is learned.
+NO_ALLOCATION = "none"
 # Saving / Borrowed file the row by how it's handled, with no category.
 HANDLED_AS_FOR_KIND = {"saving": "saving", "borrowed": "loan"}
 
@@ -160,13 +163,18 @@ def _normalise(g: ApplyGroup, row: dict) -> ApplyGroup:
     if kind not in KINDS:
         raise AllocationRejected(422, "Unknown kind")
     allowed = {
-        "out": {"expense", "transfer", "saving", "loan_repayment"},
-        "in": {"income", "transfer", "refund", "borrowed", "saving"},
+        "out": {"expense", "transfer", "saving", "loan_repayment", NO_ALLOCATION},
+        "in": {"income", "transfer", "refund", "borrowed", "saving", NO_ALLOCATION},
     }[direction]
     if kind not in allowed:
         raise AllocationRejected(422, "That type isn't for money going this way")
     if kind == "saving" and direction == "in" and row.get("sub_ledger_role") not in SAVING_ROLES:
         raise AllocationRejected(422, "Money in is saving only on a SACCO deposits or shares sub-ledger")
+    if kind == NO_ALLOCATION:
+        if (g.category_id or g.new_category_name or g.use_suggestion or g.transfer_reason_id or g.refund
+                or g.other_account_id or g.new_account or g.someone_else_name):
+            raise AllocationRejected(422, "No allocation takes no category, reason or other account")
+        return replace(g, remember=False, label=None)
     if kind in HANDLED_AS_FOR_KIND:
         if g.remember:
             raise AllocationRejected(422, "Saving and Borrowed aren't remembered")
@@ -259,6 +267,8 @@ async def categorised_here_groups(
 
 
 def _apply_kind(g: ApplyGroup, target: "_Target", category: dict | None, direction: str) -> str:
+    if target.kind == NO_ALLOCATION:
+        return NO_ALLOCATION
     if target.kind == "handling":
         return g.kind
     if target.kind == "transfer":
@@ -354,6 +364,9 @@ async def apply_groups(
         has_other_side = g.other_account_id is not None or g.new_account is not None or g.someone_else_name
         if has_other_side and not _is_transfer(g):
             raise AllocationRejected(422, "Only a Funds transfer takes where the money came from or went to")
+        if g.kind == NO_ALLOCATION:
+            targets.append((NO_ALLOCATION, None))
+            continue
         if g.kind in HANDLED_AS_FOR_KIND:
             targets.append(("handling", g.kind))
             continue
@@ -401,8 +414,8 @@ async def apply_groups(
     resolved: list[_Target] = []
     for g, (kind, value) in zip(groups, targets):
         direction = by_id[g.transaction_ids[0]]["direction"]
-        if kind == "handling":
-            resolved.append(_Target("handling", None))
+        if kind in ("handling", NO_ALLOCATION):
+            resolved.append(_Target(kind, None))
             continue
         if kind in ("reason", "reason_name"):
             reason = reasons.get(value)

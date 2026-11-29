@@ -82,6 +82,8 @@ def row_type(row: dict, *, category_types: dict, category_entry_types: dict) -> 
     if not filed:
         return None
     category_id = row.get("category_id")
+    if row.get("apply_id") and not (category_id or row.get("transfer_reason_id") or row.get("handled_as")):
+        return "none"  # ab-346: No allocation
     kind = allocation_kind(
         direction=row["direction"],
         handled_as=row.get("handled_as"),

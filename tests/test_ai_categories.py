@@ -473,3 +473,25 @@ async def test_the_job_never_raises(monkeypatch, fake_redis):
     iid = uuid4()
     await ai_category_job.run_lookup(object(), iid)
     assert (await ai_categories.lookup_status(iid))["state"] == "failed"
+
+
+async def test_ab346_user_map_keeps_earlier_mappings_after_the_category_list_changes():
+    # A suggestion stays after the user adds or renames a category: the
+    # latest mapping from any list is used, this list's first. No AI call.
+    from unittest.mock import AsyncMock as _AsyncMock
+    from uuid import uuid4 as _uuid4
+
+    from app.repositories import ai_categories as repo_module
+
+    groceries = _uuid4()
+    conn = type("Conn", (), {})()
+    conn.fetch = _AsyncMock(return_value=[
+        {"category_name": "Groceries", "category_type": "expense", "category_id": groceries},
+    ])
+    user = _uuid4()
+    found = await repo_module.get_user_map(conn, user_id=user, categories_hash="new-list")
+    assert found == {("Groceries", "expense"): groceries}
+    sql, *params = conn.fetch.await_args.args
+    assert params == [user, "new-list"]
+    assert "categories_hash = $2" not in sql.split("WHERE")[1].split("ORDER BY")[0]
+    assert "(categories_hash = $2) DESC, created_at DESC" in sql
