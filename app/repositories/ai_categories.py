@@ -56,11 +56,16 @@ async def get_user_map(
     conn: asyncpg.Pool | asyncpg.Connection, *, user_id: UUID, categories_hash: str
 ) -> dict[tuple[str, str], UUID | None]:
     """{(category_name, category_type): the user's category id, or None for
-    "none of theirs fits"} made against this category list."""
+    "none of theirs fits"} made against this category list. ab-346: a name
+    not mapped against this list yet keeps its latest earlier mapping, so a
+    suggestion isn't lost when the user adds or renames a category (no AI
+    call needed). A deleted category's mappings are gone (ON DELETE CASCADE)."""
     rows = await conn.fetch(
         """
-        SELECT category_name, category_type, category_id FROM user_category_ai_map
-        WHERE user_id = $1 AND categories_hash = $2
+        SELECT DISTINCT ON (category_name, category_type) category_name, category_type, category_id
+        FROM user_category_ai_map
+        WHERE user_id = $1
+        ORDER BY category_name, category_type, (categories_hash = $2) DESC, created_at DESC
         """,
         user_id,
         categories_hash,

@@ -60,7 +60,7 @@ class AllocationChoiceRequest(BaseModel):
     transfer_reason_id: UUID | None = None
     # ab-288: what the money is. Saving and Borrowed take no category or
     # reason; a transfer with no reason files under "Between my accounts".
-    kind: Literal["expense", "income", "refund", "transfer", "saving", "borrowed", "loan_repayment"] | None = None
+    kind: Literal["expense", "income", "refund", "transfer", "saving", "borrowed", "loan_repayment", "none"] | None = None
     # ab-285, transfers only - where the money came from (money in) or went
     # to (money out); at most one. someone_else_name is private to the user.
     other_account_id: UUID | None = None
@@ -126,7 +126,8 @@ def check_choice(group: AllocationChoiceRequest) -> None:
     chosen = sum([group.category_id is not None, group.new_category_name is not None, group.use_suggestion,
                   group.transfer_reason_id is not None])
     # ab-288: these kinds need no target (or have a default one).
-    targetless = group.kind in ("saving", "borrowed") or (group.kind == "transfer" and chosen == 0)
+    # ab-346: "none" is No allocation - seen, filed with nothing.
+    targetless = group.kind in ("saving", "borrowed", "none") or (group.kind == "transfer" and chosen == 0)
     if group.kind == "refund":
         group.refund = True
     if chosen != 1 and not targetless:

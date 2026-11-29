@@ -1131,13 +1131,6 @@ class StepResponse(BaseModel):
     step: Literal["allocation", "review"]
 
 
-async def _rows_left(pool: asyncpg.Pool, *, import_id: UUID, user_id: UUID) -> int:
-    """ab-335: the upload's rows still Pending or Suggested."""
-    loaded = await _load_preview(pool, import_id=import_id, user_id=user_id)
-    cards = card_counts(_review_groups(loaded)[0])
-    return cards["pending"] + cards["suggested"]
-
-
 @router.put("/{import_id}/step", response_model=StepResponse)
 async def set_import_step_endpoint(
     import_id: UUID,
@@ -1154,14 +1147,7 @@ async def set_import_step_endpoint(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT, detail="This statement hasn't finished processing yet"
             )
-        if body.step == "review":
-            # ab-335: every row Approved first - none Pending or Suggested.
-            left = await _rows_left(pool, import_id=import_id, user_id=user_id)
-            if left:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Accept or allocate the {left} remaining row{'s' if left != 1 else ''} first",
-                )
+        # ab-346: rows may be left Not allocated - they wait in Uncategorised.
         await set_import_allocated(pool, import_id=import_id, allocated=body.step == "review")
     except HTTPException:
         raise
