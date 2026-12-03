@@ -76,3 +76,31 @@ def limits(monkeypatch):
             monkeypatch.setattr(f"app.services.limits.{name}", AsyncMock(return_value=used))
 
     return set_limit
+
+
+class ClosedPeriods:
+    """ab-169: what the closed-period lookups answer. Tests run against
+    fake pools, so nothing is closed unless a test says so through the
+    closed_periods fixture."""
+
+    def __init__(self):
+        self.transaction_ids: set = set()
+        self.dates: set = set()
+        self.import_ids: set = set()
+
+    async def closed_transaction_ids(self, conn, *, transaction_ids):
+        return {t for t in transaction_ids if t in self.transaction_ids}
+
+    async def closed_dates(self, conn, *, account_id, dates):
+        return {d for d in dates if d in self.dates}
+
+    async def import_has_closed_rows(self, conn, *, import_id):
+        return import_id in self.import_ids
+
+
+@pytest.fixture(autouse=True)
+def closed_periods(monkeypatch):
+    state = ClosedPeriods()
+    for name in ("closed_transaction_ids", "closed_dates", "import_has_closed_rows"):
+        monkeypatch.setattr(f"app.repositories.closed_periods.{name}", getattr(state, name))
+    return state

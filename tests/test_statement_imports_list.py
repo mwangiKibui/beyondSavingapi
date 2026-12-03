@@ -44,6 +44,13 @@ def fake_user():
     app.dependency_overrides.pop(get_current_user_id, None)
 
 
+# ab-168: the period figures are null until a statement is parsed.
+NO_ALLOCATION_PROGRESS = {
+    "lines_count": None, "fully_allocated_count": None, "partly_allocated_count": None,
+    "not_allocated_count": None, "left_to_allocate": None, "currency": None, "closed_at": None,
+}
+
+
 def test_list_statement_imports_requires_auth(client):
     response = client.get("/statement-imports")
     assert response.status_code == 401
@@ -63,7 +70,7 @@ def test_list_statement_imports_defaults(client, fake_user, fake_pool, monkeypat
     assert response.status_code == 200
     body = response.json()
     assert body == {"items": [{**SAMPLE_ITEM, "file_type": "pdf", "reviewed_at": None, "allocated_at": None, "added_count": None, "allocated_count": None,
-                               "progress": None, "ai_lookup": None}],
+                               "progress": None, "ai_lookup": None, **NO_ALLOCATION_PROGRESS}],
                     "total": 1, "page": 1,
                     "page_size": 10}
 

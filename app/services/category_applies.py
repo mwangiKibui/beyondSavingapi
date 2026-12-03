@@ -64,6 +64,7 @@ from app.repositories.transfer_reasons import BETWEEN_MY_ACCOUNTS
 from app.services.sub_ledger_roles import SAVING_ROLES
 from app.services.allocations import CATEGORY_TYPE_FOR_DIRECTION, AllocationPlan, AllocationRejected
 from app.services.import_handling import pair_hand_filed_transfers, undo_handling, unpair_hand_filed
+from app.services.closed_periods import assert_open, closed_ids
 from app.services.description_keywords import load_keyword_context
 from app.services.category_suggestions import (
     Directory,
@@ -308,6 +309,7 @@ async def apply_groups(
     by_id = {r["id"]: r for r in rows}
     if set(all_ids) - by_id.keys():
         raise AllocationRejected(404, "Transaction not found")
+    await assert_open(conn, all_ids)
     # ab-335: editing rows already allocated - their allocations go first.
     # Rows handled at import or paired as a transfer leg keep their own
     # ways back ("Not a charge…", Undo).
@@ -783,6 +785,7 @@ async def edit_allocation(
     rows = await lock_rows_for_apply(conn, user_id=user_id, transaction_ids=[transaction_id])
     if not rows:
         raise AllocationRejected(404, "Transaction not found")
+    await assert_open(conn, [transaction_id])
     row = rows[0]
     released: list[UUID] = []
     if row["handled_as"]:
@@ -807,6 +810,8 @@ async def undo_apply(
     if applied["undone_at"] is not None:
         raise AllocationRejected(409, "This was already undone")
     reopened = await delete_apply_allocations(conn, apply_id=apply_id)
+    # ab-169: the caller's transaction rolls the delete back.
+    await assert_open(conn, reopened)
     if applied.get("kind") in HANDLED_AS_FOR_KIND:
         await set_rows_handled(conn, transaction_ids=reopened, handled_as=None)
     if applied["remember"]:
@@ -832,6 +837,7 @@ async def reopen_lines(
     reopened = await delete_apply_line_allocations(conn, apply_id=apply_id, transaction_ids=transaction_ids)
     if set(transaction_ids) - set(reopened):
         raise AllocationRejected(422, "One or more rows aren't part of this choice")
+    await assert_open(conn, reopened)
     if applied.get("kind") in HANDLED_AS_FOR_KIND:
         await set_rows_handled(conn, transaction_ids=reopened, handled_as=None)
     if await count_apply_allocations(conn, apply_id=apply_id) == 0:
@@ -853,6 +859,9 @@ async def apply_earlier(conn: asyncpg.Connection, *, user_id: UUID, apply_id: UU
     if applied["undone_at"] is not None:
         raise AllocationRejected(409, "This was undone")
     rows = await get_uncategorised_rows(conn, user_id=user_id)
+    # ab-169: rows waiting in a closed period stay as they are.
+    closed = await closed_ids(conn, [r["id"] for r in rows])
+    rows = [r for r in rows if r["id"] not in closed]
     keys = extract_row_keys(rows, secret=secret)
     waiting = [r["id"] for r in rows if payee_group_key(keys[r["id"]], r["direction"], r["id"]) == applied["group_key"]]
     if not waiting:

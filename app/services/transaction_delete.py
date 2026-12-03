@@ -16,6 +16,7 @@ from app.repositories.transactions import (
     soft_delete_transaction,
 )
 from app.services.allocations import AllocationRejected
+from app.services.closed_periods import assert_open
 from app.services.import_handling import pair_hand_filed_transfers, undo_handling, unpair_hand_filed
 
 STATEMENT_ROW = (
@@ -33,6 +34,7 @@ async def delete_manual_transaction(
         raise AllocationRejected(404, "Transaction not found")
     if row["import_id"] is not None:
         raise AllocationRejected(409, STATEMENT_ROW)
+    await assert_open(conn, [transaction_id])
     released: list[UUID] = []
     # A paired transfer is unpaired first, as Undo / Edit do: the other side
     # goes back to waiting or the review.
@@ -51,6 +53,7 @@ async def restore_manual_transaction(conn: asyncpg.Connection, *, user_id: UUID,
     row = await lock_deleted_manual_transaction(conn, transaction_id=transaction_id, user_id=user_id)
     if row is None:
         raise AllocationRejected(404, "Transaction not found")
+    await assert_open(conn, [transaction_id])
     try:
         await restore_transaction(conn, transaction_id=transaction_id)
     except asyncpg.UniqueViolationError:

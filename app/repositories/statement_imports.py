@@ -6,21 +6,49 @@ import asyncpg
 from app.services.statement_files import file_type_of
 
 
-async def list_statement_imports(
-    pool: asyncpg.Pool,
-    *,
-    user_id: UUID,
-    page: int,
-    page_size: int,
-    search: str | None,
-    status: str | None,
-    account_id: UUID | None,
-    sort_dir: str,
-) -> tuple[list[dict], int]:
-    # Joined through accounts.user_id - never scoped to statement_imports
-    # directly, so a user can never see another user's imports even if
-    # they guess an import id or account id.
-    base_query = """
+# ab-168: how far a statement's lines are allocated. A statement covers
+# every live line on its account dated in its period (rows an earlier
+# overlapping upload recorded and manual entries too - closing locks the
+# dates); without a period, the rows this upload added. A line is fully
+# allocated once its allocations cover its amount - "No allocation" rows
+# (an allocation with no category) and rows handled at import included.
+# Only for a parsed upload; null otherwise. Needs statement_imports si and
+# accounts a.
+ALLOCATION_PROGRESS_COLUMNS = """
+            CASE WHEN si.status = 'parsed' THEN prog.lines_count END AS lines_count,
+            CASE WHEN si.status = 'parsed' THEN prog.fully_allocated_count END AS fully_allocated_count,
+            CASE WHEN si.status = 'parsed' THEN prog.partly_allocated_count END AS partly_allocated_count,
+            CASE WHEN si.status = 'parsed' THEN prog.not_allocated_count END AS not_allocated_count,
+            CASE WHEN si.status = 'parsed' THEN prog.left_to_allocate END AS left_to_allocate,
+            a.currency,
+            cp.closed_at
+"""
+ALLOCATION_PROGRESS_JOINS = """
+        LEFT JOIN LATERAL (
+            SELECT COUNT(*) AS lines_count,
+                   COUNT(*) FILTER (WHERE x.allocated >= x.amount) AS fully_allocated_count,
+                   COUNT(*) FILTER (WHERE x.allocated > 0 AND x.allocated < x.amount) AS partly_allocated_count,
+                   COUNT(*) FILTER (WHERE x.allocated = 0 AND x.amount > 0) AS not_allocated_count,
+                   COALESCE(SUM(GREATEST(x.amount - x.allocated, 0)), 0) AS left_to_allocate
+            FROM (
+                SELECT t.amount, COALESCE((SELECT SUM(al.original_amount) FROM allocations al
+                                           WHERE al.transaction_id = t.id), 0) AS allocated
+                FROM transactions t
+                WHERE si.status = 'parsed' AND si.period_start IS NOT NULL AND si.period_end IS NOT NULL
+                  AND t.account_id = si.account_id AND t.txn_date BETWEEN si.period_start AND si.period_end
+                UNION ALL
+                SELECT t.amount, COALESCE((SELECT SUM(al.original_amount) FROM allocations al
+                                           WHERE al.transaction_id = t.id), 0)
+                FROM transactions t
+                WHERE si.status = 'parsed' AND (si.period_start IS NULL OR si.period_end IS NULL)
+                  AND t.import_id = si.id
+            ) x
+        ) prog ON true
+        LEFT JOIN closed_periods cp ON cp.statement_import_id = si.id AND cp.reopened_at IS NULL
+"""
+
+
+_ITEM_SELECT = f"""
         SELECT
             si.id, si.account_id, a.nickname AS account_nickname, si.file_name,
             si.status, si.period_start, si.period_end, si.row_count,
@@ -35,10 +63,30 @@ async def list_statement_imports(
                  THEN (SELECT COUNT(*) FROM transactions t WHERE t.import_id = si.id
                        AND EXISTS (SELECT 1 FROM allocations al WHERE al.transaction_id = t.id)) END AS allocated_count,
             p.step AS progress_step, p.reviewed_count AS progress_reviewed_count,
-            p.total_count AS progress_total_count, p.updated_at AS progress_updated_at
+            p.total_count AS progress_total_count, p.updated_at AS progress_updated_at,
+            {ALLOCATION_PROGRESS_COLUMNS}
         FROM statement_imports si
         JOIN accounts a ON a.id = si.account_id
         LEFT JOIN statement_import_progress p ON p.import_id = si.id
+        {ALLOCATION_PROGRESS_JOINS}
+"""
+
+
+async def list_statement_imports(
+    pool: asyncpg.Pool,
+    *,
+    user_id: UUID,
+    page: int,
+    page_size: int,
+    search: str | None,
+    status: str | None,
+    account_id: UUID | None,
+    sort_dir: str,
+) -> tuple[list[dict], int]:
+    # Joined through accounts.user_id - never scoped to statement_imports
+    # directly, so a user can never see another user's imports even if
+    # they guess an import id or account id.
+    where = """
         WHERE a.user_id = $1
           AND ($2::text IS NULL OR si.file_name ILIKE '%' || $2 || '%')
           AND ($3::text IS NULL OR si.status = $3)
@@ -46,20 +94,31 @@ async def list_statement_imports(
     """
     params = [user_id, search, status, account_id]
 
+    # The count skips the per-row figures.
     count_row = await pool.fetchrow(
-        f"SELECT COUNT(*) AS total FROM ({base_query}) counted", *params
+        f"SELECT COUNT(*) AS total FROM statement_imports si JOIN accounts a ON a.id = si.account_id {where}",
+        *params,
     )
     total = count_row["total"]
 
     order_direction = "ASC" if sort_dir == "asc" else "DESC"
     paged_query = f"""
-        {base_query}
+        {_ITEM_SELECT}
+        {where}
         ORDER BY si.created_at {order_direction}
         LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}
     """
     rows = await pool.fetch(paged_query, *params, page_size, (page - 1) * page_size)
 
     return [dict(row) for row in rows], total
+
+
+async def get_import_item(
+    conn: asyncpg.Pool | asyncpg.Connection, *, import_id: UUID, user_id: UUID
+) -> dict | None:
+    """One upload as the uploads list shows it (ab-169 close / reopen)."""
+    row = await conn.fetchrow(f"{_ITEM_SELECT} WHERE si.id = $1 AND a.user_id = $2", import_id, user_id)
+    return dict(row) if row else None
 
 
 async def get_import_owned_by_user(pool: asyncpg.Pool, *, import_id: UUID, user_id: UUID) -> dict | None:

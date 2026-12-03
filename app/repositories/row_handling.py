@@ -6,6 +6,11 @@ from uuid import UUID
 
 import asyncpg
 
+from app.repositories.closed_periods import in_open_period_sql
+
+# ab-169: pairing changes both rows, so rows in a closed period never pair.
+_OPEN = in_open_period_sql("t")
+
 
 async def get_owned_providers(conn: asyncpg.Connection, *, user_id: UUID) -> set[str]:
     rows = await conn.fetch("SELECT DISTINCT provider FROM accounts WHERE user_id = $1", user_id)
@@ -84,13 +89,14 @@ async def delete_allocations(conn: asyncpg.Connection, *, transaction_ids: list[
 
 async def get_waiting_transfer_legs(conn: asyncpg.Connection, *, user_id: UUID) -> list[dict]:
     rows = await conn.fetch(
-        """
+        f"""
         SELECT t.id, t.account_id, a.provider, a.nickname, t.direction, t.amount, t.currency,
                t.txn_date, t.description, t.handled_as, sl.role AS sub_ledger_role
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
         WHERE a.user_id = $1 AND t.handled_as = 'transfer' AND t.transfer_group_id IS NULL
+          AND {_OPEN}
         ORDER BY t.txn_date, t.id
         """,
         user_id,
@@ -106,13 +112,14 @@ async def get_pair_candidates(
     or a row nobody has handled or categorised. Locked, so a concurrent
     pairing can't claim the same row."""
     rows = await conn.fetch(
-        """
+        f"""
         SELECT t.id, t.account_id, a.provider, a.nickname, t.direction, t.amount, t.currency,
                t.txn_date, t.description, t.handled_as, sl.role AS sub_ledger_role
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
         WHERE a.user_id = $1
+          AND {_OPEN}
           AND t.amount = ANY($2::numeric[])
           AND t.txn_date BETWEEN $3 AND $4
           AND t.transfer_group_id IS NULL
@@ -228,7 +235,7 @@ async def get_hand_filed_legs(conn: asyncpg.Connection, *, user_id: UUID) -> lis
     shares sub-ledger - then source_sub_ledger_id is set and
     source_account_id is that sub-ledger's account."""
     rows = await conn.fetch(
-        """
+        f"""
         SELECT t.id, t.account_id, a.nickname, t.direction, t.amount, t.currency, t.txn_date,
                src.source_account_id, src.source_sub_ledger_id
         FROM transactions t
@@ -249,6 +256,7 @@ async def get_hand_filed_legs(conn: asyncpg.Connection, *, user_id: UUID) -> lis
         ) src ON true
         JOIN accounts sa ON sa.id = src.source_account_id AND sa.user_id = $1
         WHERE a.user_id = $1 AND t.handled_as IS NULL AND t.transfer_group_id IS NULL
+          AND {_OPEN}
         ORDER BY t.txn_date, t.id
         """,
         user_id,
@@ -265,13 +273,14 @@ async def get_hand_pair_candidates(
     (ab-293) a row handled as saving on a deposits / shares sub-ledger.
     Locked, so a concurrent pairing can't claim the same row."""
     rows = await conn.fetch(
-        """
+        f"""
         SELECT t.id, t.account_id, a.nickname, t.direction, t.amount, t.currency, t.txn_date, t.handled_as,
                t.sub_ledger_id, sl.role AS sub_ledger_role
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
         WHERE a.user_id = $1
+          AND {_OPEN}
           AND t.account_id = ANY($2::uuid[])
           AND t.amount = ANY($3::numeric[])
           AND t.txn_date BETWEEN $4 AND $5

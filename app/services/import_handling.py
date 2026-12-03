@@ -41,6 +41,7 @@ from app.repositories.row_handling import (
     unlink_transfer,
 )
 from app.services.allocations import CATEGORY_TYPE_FOR_DIRECTION
+from app.services.closed_periods import assert_open, closed_ids
 from app.services.merchant_keys import extract_key
 from app.services.row_handling import (
     BETWEEN_MY_ACCOUNTS,
@@ -125,10 +126,14 @@ async def handle_import(conn: asyncpg.Connection, *, statement_import: dict, sec
         period_end=statement_import["period_end"],
     )
     owned = frozenset(await get_owned_providers(conn, user_id=user_id))
+    # ab-169: rows landing in a closed period arrive not allocated.
+    closed = await closed_ids(conn, [row["id"] for row in rows])
     planned = [
         (row, handling)
         for row in rows
-        if _is_untouched(row) and (handling := _classify(row, provider=provider, owned=owned, secret=secret))
+        if row["id"] not in closed
+        and _is_untouched(row)
+        and (handling := _classify(row, provider=provider, owned=owned, secret=secret))
     ]
     # ab-259: a move inside a SACCO shows on both sub-ledgers. Saving is
     # counted on the savings side; the withdrawable side is a transfer.
@@ -199,6 +204,10 @@ async def rehandle_sub_ledger(conn: asyncpg.Connection, *, user_id: UUID, sub_le
     edited or marked "Not ...", and paired transfers, are left alone.
     Returns how many rows changed."""
     rows = await get_rehandle_rows(conn, user_id=user_id, sub_ledger_id=sub_ledger_id)
+    if rows:
+        # ab-169: rows in a closed period keep how they were filed.
+        closed = await closed_ids(conn, [row["id"] for row in rows])
+        rows = [row for row in rows if row["id"] not in closed]
     if not rows:
         return 0
     owned = frozenset(await get_owned_providers(conn, user_id=user_id))
@@ -286,6 +295,7 @@ async def undo_handling(conn: asyncpg.Connection, *, transaction_id: UUID, user_
         raise HandlingRejected(404, "Transaction not found")
     if row["handled_as"] is None:
         raise HandlingRejected(409, "This row wasn't handled automatically")
+    await assert_open(conn, [row["id"]])
     await delete_allocations(conn, transaction_ids=[row["id"]])
     await dismiss_handling(conn, transaction_id=row["id"])
     back_in_review = [row["id"]]
@@ -301,6 +311,8 @@ async def _release_other_leg(conn: asyncpg.Connection, *, other_id: UUID, user_i
     transfer by itself, a saving when it is one, else back to the review
     (returns True)."""
     other = await get_handled_transaction(conn, transaction_id=other_id, user_id=user_id)
+    # ab-169: the other side changes too, so it must be open as well.
+    await assert_open(conn, [other_id])
     await unlink_transfer(conn, transaction_ids=[other_id])
     if other["handled_as"] is None:
         # ab-285: a row the user filed by hand keeps their choice.
@@ -407,6 +419,7 @@ async def change_handled_category(
         raise HandlingRejected(422, "The category's type doesn't match the row's direction")
     if float(row["amount"]) <= 0:
         raise HandlingRejected(422, "A zero-amount row can't be categorised")
+    await assert_open(conn, [row["id"]])
     await delete_allocations(conn, transaction_ids=[row["id"]])
     await insert_handled_allocations(
         conn,

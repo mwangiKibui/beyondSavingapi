@@ -37,7 +37,10 @@ from app.repositories.statement_imports import (
     list_statement_imports,
     set_import_allocated,
     accept_handled_rows,
+    get_import_item,
 )
+from app.repositories import closed_periods as closed_periods_repo
+from app.services.closed_periods import PeriodClosed, assert_import_open, assert_open
 from app.repositories.notifications import generate_budget_alerts
 from app.repositories.sub_ledgers import list_sub_ledgers
 from app.services.ai_categories import load_ai_context, lookup_status, queue_lookup, running_lookups
@@ -145,6 +148,20 @@ class StatementImportListItem(_FileTyped):
     progress: ListProgress | None = None
     # ab-338: "running" while the AI suggests categories for its payees.
     ai_lookup: Literal["running"] | None = None
+    # ab-168: how far the statement's lines are allocated - every live line
+    # on its account dated in its period (null until parsed). A line is
+    # fully allocated once its allocations cover it, "No allocation"
+    # included. allocated_count above is the upload's own rows with any
+    # allocation (the delete confirmation); these are about the period.
+    lines_count: int | None = None
+    fully_allocated_count: int | None = None
+    partly_allocated_count: int | None = None
+    not_allocated_count: int | None = None
+    # What is left to allocate, in the account's currency.
+    left_to_allocate: float | None = None
+    currency: str | None = None
+    # ab-169: set while the statement's period is closed.
+    closed_at: datetime | None = None
 
 
 def _list_item(row: dict) -> dict:
@@ -1189,7 +1206,11 @@ async def accept_handled_endpoint(
         if body.transaction_ids is not None:
             wanted = set(body.transaction_ids)
             handled = [i for i in handled if i in wanted]
+        if handled:
+            await assert_open(pool, handled)
         accepted = await accept_handled_rows(pool, transaction_ids=handled) if handled else 0
+    except PeriodClosed as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
     except HTTPException:
         raise
     except Exception:
@@ -1220,6 +1241,8 @@ async def delete_statement_import_endpoint(
         statement_import = await _owned_import(pool, import_id=import_id, user_id=user_id)
         if statement_import["status"] == "pending":
             raise ImportStillProcessing()
+        # ab-169: deleting would take rows out of a closed period.
+        await assert_import_open(pool, import_id=import_id)
         removed = await soft_delete_import(pool, import_id=import_id)
         if removed is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Statement import not found")
@@ -1227,6 +1250,8 @@ async def delete_statement_import_endpoint(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="This statement hasn't finished processing yet"
         ) from None
+    except PeriodClosed as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
     except HTTPException:
         raise
     except Exception:
@@ -1236,3 +1261,90 @@ async def delete_statement_import_endpoint(
         ) from None
     logger.info("Deleted import %s (%d transactions), user %s", import_id, removed, user_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- ab-169: closing and reopening a statement's period ---------------------
+
+
+class LinesStillToAllocate(Exception):
+    def __init__(self, count: int):
+        super().__init__(count)
+        self.count = count
+
+
+@router.post("/{import_id}/close", response_model=StatementImportListItem)
+async def close_period_endpoint(
+    import_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    """Closes the statement's period once the import is finished and every
+    line dated in it is fully allocated ("No allocation" counts). While it
+    is closed, nothing dated in it can change."""
+    _require_pool(pool)
+    try:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                item = await get_import_item(conn, import_id=import_id, user_id=user_id)
+                if item is None:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Statement import not found")
+                if item["closed_at"] is not None:
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This period is already closed")
+                if item["status"] != "parsed" or item["period_start"] is None or item["period_end"] is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Only a statement with a known period can be closed",
+                    )
+                if item["reviewed_at"] is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Finish this import first"
+                    )
+                left = (item["lines_count"] or 0) - (item["fully_allocated_count"] or 0)
+                if left:
+                    raise LinesStillToAllocate(left)
+                closed = await closed_periods_repo.close_period(conn, statement_import=item, user_id=user_id)
+                if closed is None:
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This period is already closed")
+                item = await get_import_item(conn, import_id=import_id, user_id=user_id)
+    except LinesStillToAllocate as exc:
+        noun = "line is" if exc.count == 1 else "lines are"
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"{exc.count} {noun} still to allocate"
+        ) from None
+    except HTTPException:
+        raise
+    except Exception:
+        logger.error("Unexpected error closing the period of import %s, user %s", import_id, user_id, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=GENERIC_ERROR_MESSAGE
+        ) from None
+    logger.info("Closed the period of import %s, user %s", import_id, user_id)
+    return _list_item(item)
+
+
+@router.post("/{import_id}/reopen", response_model=StatementImportListItem)
+async def reopen_period_endpoint(
+    import_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    """Reopens a closed statement period; its lines can change again."""
+    _require_pool(pool)
+    try:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                item = await get_import_item(conn, import_id=import_id, user_id=user_id)
+                if item is None:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Statement import not found")
+                if not await closed_periods_repo.reopen_period(conn, import_id=import_id, user_id=user_id):
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This period isn't closed")
+                item = await get_import_item(conn, import_id=import_id, user_id=user_id)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.error("Unexpected error reopening the period of import %s, user %s", import_id, user_id, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=GENERIC_ERROR_MESSAGE
+        ) from None
+    logger.info("Reopened the period of import %s, user %s", import_id, user_id)
+    return _list_item(item)

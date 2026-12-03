@@ -28,6 +28,7 @@ from app.repositories.category_suggestions import (
 )
 from app.repositories.import_progress import delete_progress
 from app.repositories.transactions import insert_bulk_allocations
+from app.services.closed_periods import assert_open
 from app.services.allocations import (
     CATEGORY_TYPE_FOR_DIRECTION,
     AllocationPlan,
@@ -79,6 +80,7 @@ async def confirm_import(
 ) -> ConfirmResult:
     item_by_id = {item.transaction_id: item for item in items}
     await lock_transactions(conn, transaction_ids=list(item_by_id))
+    await assert_open(conn, list(item_by_id))
 
     # Same scope as the preview: this import's rows plus statement rows on
     # its account within its period.
