@@ -70,6 +70,7 @@ def test_activity_pagination_and_authentication(api):
 
 @pytest.mark.parametrize("overrides, expected", [
     ({}, "2027-04-30"),  # Three more payments from a February due date, original day 31.
+    ({"final_scheduled_payment_date": date(2027, 1, 1)}, None),
     ({"balance": Decimal("200")}, "2027-03-31"),
     ({"ends_on": date(2027, 10, 1)}, "2027-10-01"),
     ({"final_scheduled_payment_date": date(2027, 7, 4)}, "2027-07-04"),
@@ -81,7 +82,7 @@ def test_activity_pagination_and_authentication(api):
     ({"balance": Decimal("9999999999999999.99"), "instalment": Decimal(".01")}, None),
 ])
 def test_payoff_projection(overrides, expected):
-    loan = dict(status="active", balance=Decimal("200.01"), ends_on=None, final_scheduled_payment_date=None,
+    loan = dict(status="active", today=date(2027, 2, 1), balance=Decimal("200.01"), ends_on=None, final_scheduled_payment_date=None,
                 next_payment_on=date(2027, 1, 31), next_repayment_date=date(2027, 2, 28), instalment=Decimal("100"),
                 repayment_frequency="monthly", total_to_repay=Decimal("400"), interest_rate=None)
     projection = projected_end({**loan, **overrides})

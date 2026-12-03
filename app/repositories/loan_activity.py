@@ -64,7 +64,9 @@ def projected_end(loan: dict) -> date | None:
     # A stated end date or finite repayment schedule takes precedence.
     known = loan["final_scheduled_payment_date"] or loan["ends_on"]
     if known:
-        return known
+        # An expired schedule remains in the loan terms. An outstanding loan
+        # has no future payoff estimate once that schedule has run out.
+        return known if known >= loan["today"] else None
     due = loan["next_repayment_date"]
     instalment = loan["instalment"]
     if not due or not instalment or (loan["total_to_repay"] is None and loan["interest_rate"] != 0):
