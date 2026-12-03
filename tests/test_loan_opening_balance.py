@@ -288,6 +288,14 @@ async def test_fuliza_overdraft_uses_only_its_own_statement_movements(loan_db):
     assert {i["transaction_id"] for i in items["items"]} == expected
     assert (await read(offset=2, limit=2))["items"] == items["items"][2:4]
     # Two facilities claiming the same statement are ambiguous; only explicit links survive.
-    await facility(mobile, "Fuliza M-Pesa")
+    successor = await facility(mobile, "Fuliza MPesa")
     assert (await read())["total"] == 1
     assert (await summaries())[fuliza]["balance"] == 0
+    # A replacement can read rows after its opening when the prior facility is closed.
+    # Explicit links remain with that prior facility even when dated after the switch.
+    await conn.execute("UPDATE loans_all SET status = 'closed' WHERE id = $1", fuliza)
+    replacement = await get_loan_activity(conn, user_id=owner, loan_id=successor, limit=20, offset=0)
+    assert {i["transaction_id"] for i in replacement["items"]} == {draw, charge}
+    assert (await read())["items"][0]["transaction_id"] == repayment
+    latest = (await summaries())[successor]
+    assert (latest["balance"], latest["charges_month"]) == (550, 6)

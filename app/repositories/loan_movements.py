@@ -38,6 +38,10 @@ _INFERRED = rf"""
           WHERE other.user_id = l.user_id AND other.id <> l.id AND other.kind = 'overdraft'
             AND other.linked_account_id = a.id AND other.linked_sub_ledger_id IS NOT DISTINCT FROM t.sub_ledger_id
             AND lower(trim(COALESCE(i.name, other.lender_other))) IN {_FULIZA_NAMES}
+            -- Multiple active facilities are ambiguous. After replacement, only the
+            -- active facility may infer new rows beyond its end-of-day opening.
+            AND (l.status <> 'active' OR other.status = 'active'
+                 OR t.txn_date <= COALESCE(l.opening_balance_date, l.starts_on, l.created_at::date))
       )
 """
 
