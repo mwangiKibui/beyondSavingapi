@@ -69,7 +69,8 @@ def test_filters_and_owner_scope(api):
 ])
 def test_returned_balance_progress_and_schedule(api, kind, status, balance, percent, due):
     client, pool, _ = api
-    row = dict(id=uuid4(), kind=kind, status=status, name="School fees", lender_name="Family",
+    name = None if status == "closed" else "School fees"
+    row = dict(id=uuid4(), kind=kind, status=status, name=name, lender_name="Family",
                currency="KES", amount=Decimal("100.00"), balance=Decimal(balance),
                repayment_frequency="weekly", starts_on=D("2026-01-01"), ends_on=None,
                repayment_day_of_month=None, repayment_weekday=1, repayment_date=None, today=D("2026-01-10"))
@@ -77,7 +78,7 @@ def test_returned_balance_progress_and_schedule(api, kind, status, balance, perc
     response = client.get("/loans")
     assert response.status_code == 200
     assert response.json()["items"] == [dict(
-        id=str(row["id"]), kind=kind, status=status, name="School fees", lender_name="Family",
+        id=str(row["id"]), kind=kind, status=status, name=name, lender_name="Family",
         currency="KES", amount="100.00", balance=balance, percent_paid_off=percent, next_repayment_date=due,
     )]
 

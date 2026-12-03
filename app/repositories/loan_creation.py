@@ -31,8 +31,12 @@ async def _active_lender(conn: asyncpg.Connection, institution_id: UUID) -> str:
     return name
 
 
+def _ledger_nickname(name: str | None, lender: str, currency: str, amount: Decimal) -> str:
+    return name or f"{lender} · {currency} {amount:,.2f}"
+
+
 async def create_loan(
-    pool: asyncpg.Pool, *, user_id: UUID, kind: str, name: str, institution_id: UUID | None,
+    pool: asyncpg.Pool, *, user_id: UUID, kind: str, name: str | None, institution_id: UUID | None,
     lender_other: str | None, currency: str | None, amount: Decimal, interest_rate: Decimal | None,
     interest_method: str | None, instalment: Decimal | None, repayment_frequency: str | None,
     repayment_day_of_month: int | None, repayment_weekday: int | None, repayment_date: date | None,
@@ -74,7 +78,7 @@ async def create_loan(
                 INSERT INTO accounts (user_id, nickname, account_type, provider, account_number, currency)
                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id
                 """,
-                user_id, name, kind, provider, str(uuid4()), currency,
+                user_id, _ledger_nickname(name, provider, currency, amount), kind, provider, str(uuid4()), currency,
             )
         row = await conn.fetchrow(
             f"""
@@ -116,9 +120,17 @@ async def save_loan_terms(
         f"UPDATE loans SET {assignments}, updated_at = now() WHERE id = $1 AND user_id = $2",
         loan_id, user_id, *changes.values(),
     )
-    if current["ledger_account_id"] and ("name" in changes or provider is not None):
+    if not current["ledger_account_id"]:
+        return
+    name = changes.get("name", current["name"])
+    if "name" in changes or provider is not None or (name is None and "amount" in changes):
+        lender = provider or current["lender_other"]
+        if not name and lender is None:
+            # Existing loans can still point to an institution retired since creation.
+            lender = await conn.fetchval("SELECT name FROM institutions WHERE id = $1", current["institution_id"])
+        nickname = _ledger_nickname(name, lender, current["currency"], changes.get("amount", current["amount"]))
         await conn.execute(
             """UPDATE accounts SET nickname = $3, provider = COALESCE($4, provider), updated_at = now()
                WHERE id = $1 AND user_id = $2""",
-            current["ledger_account_id"], user_id, changes.get("name", current["name"]), provider,
+            current["ledger_account_id"], user_id, nickname, provider,
         )

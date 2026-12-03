@@ -51,7 +51,7 @@ class LoanDB:
         return self.loan.copy()
 
     async def fetchval(self, sql, institution):
-        assert "retired_at IS NULL" in sql
+        assert "FROM institutions" in sql
         return "Equity Bank" if institution == self.institution else None
 
     async def execute(self, sql, *args):
@@ -126,7 +126,7 @@ def test_linked_loan_never_updates_cash_account(resource):
 
 @pytest.mark.parametrize("fields", [
     {}, {"currency": "USD"}, {"ledger_account_id": str(uuid4())}, {"status": None}, {"status": "oops"},
-    {"amount": None}, {"amount": 0}, {"lender_other": None}, {"name": " "},
+    {"amount": None}, {"amount": 0}, {"lender_other": None}, {"name": "a" * 101},
     {"repayment_frequency": "weekly"}, {"ends_on": "2025-12-01"}, {"interest_method": "flat"},
 ])
 def test_invalid_change_preserves_record(resource, fields):
@@ -160,3 +160,28 @@ def test_write_failure_rolls_back(resource):
     assert result.status_code == 500
     assert "database internal error" not in result.text
     assert db.loan["name"] == "School fees"
+
+@pytest.mark.parametrize("empty_name", [None, "  "])
+def test_clear_name_and_refresh_ledger_with_current_terms(resource, empty_name):
+    client, db, path = resource
+    result = client.patch(path, json={"name": empty_name})
+    assert result.status_code == 200, result.text
+    assert result.json()["name"] is None
+    assert client.get(path).json()["name"] is None
+    assert "Chama · KES 4,500.00" in db.ledger_updates[-1]
+    assert client.patch(path, json={"amount": "2400.25"}).status_code == 200
+    assert "Chama · KES 2,400.25" in db.ledger_updates[-1]
+    assert client.patch(path, json={"institution_id": str(db.institution), "lender_other": None}).status_code == 200
+    assert "Equity Bank · KES 2,400.25" in db.ledger_updates[-1]
+    assert client.patch(path, json={"amount": 100}).status_code == 200
+    assert "Equity Bank · KES 100.00" in db.ledger_updates[-1]
+    assert client.patch(path, json={"name": "New custom name"}).status_code == 200
+    assert "New custom name" in db.ledger_updates[-1]
+
+
+def test_keep_custom_name_when_changing_amount_and_lender(resource):
+    client, db, path = resource
+    result = client.patch(path, json={"amount": 16000, "lender_other": "Another lender"})
+    assert result.status_code == 200
+    assert result.json()["name"] == "School fees"
+    assert "School fees" in db.ledger_updates[-1]

@@ -6,7 +6,7 @@ from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.api.accounts import Currency
 from app.core.db import get_pool
@@ -28,6 +28,7 @@ LoanStatus = Literal["active", "paid_off", "closed"]
 class OptionalLoanTerms(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
+    name: Name | None = None
     institution_id: UUID | None = None
     lender_other: Name | None = None
     interest_rate: Decimal | None = Field(default=None, ge=0, max_digits=6, decimal_places=3)
@@ -40,10 +41,16 @@ class OptionalLoanTerms(BaseModel):
     starts_on: date | None = None
     ends_on: date | None = None
 
+    @field_validator("name", mode="before")
+    @classmethod
+    def blank_name_as_none(cls, value):
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
 
 class CreateLoanRequest(OptionalLoanTerms):
     kind: Literal["loan", "overdraft"] = "loan"
-    name: Name
     currency: Currency | None = None
     amount: Money
     linked_account_id: UUID | None = None
@@ -67,7 +74,6 @@ class CreateLoanRequest(OptionalLoanTerms):
 
 
 class UpdateLoanRequest(OptionalLoanTerms):
-    name: Name | None = None
     amount: Money | None = None
     status: LoanStatus | None = None
 

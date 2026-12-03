@@ -23,7 +23,7 @@ class LoanListItem(BaseModel):
     id: UUID
     kind: LoanKind
     status: LoanStatus
-    name: str
+    name: str | None
     lender_name: str
     currency: str
     amount: Decimal

@@ -104,7 +104,7 @@ def test_sub_ledger_link_uses_its_owner_and_currency(client_db):
 
 
 @pytest.mark.parametrize("extra", [
-    {"lender_other": " "}, {"name": ""}, {"institution_id": str(uuid4())},
+    {"lender_other": " "}, {"name": "a" * 101}, {"institution_id": str(uuid4())},
     {"amount": "-1"}, {"amount": "0.001"}, {"amount": "10000000000000000"},
     {"repayment_day_of_month": 10}, {"repayment_frequency": "weekly", "repayment_day_of_month": 10},
     {"repayment_frequency": "monthly", "repayment_day_of_month": 32},
@@ -164,3 +164,12 @@ def test_pool_unavailable(client_db):
     client, _ = client_db
     app.dependency_overrides[get_pool] = lambda: None
     assert client.post("/loans", json=BASIC).status_code == 503
+
+
+@pytest.mark.parametrize("name_field", [{}, {"name": None}, {"name": ""}, {"name": "   "}])
+def test_standalone_loan_without_custom_name(client_db, name_field):
+    client, db = client_db
+    result = client.post("/loans", json={"lender_other": "Village Chama", "amount": "5000.00", **name_field})
+    assert result.status_code == 201, result.text
+    assert result.json()["name"] is None
+    assert db.writes[0][1][1] == "Village Chama · KES 5,000.00"
