@@ -14,7 +14,7 @@ from app.core.db import get_pool
 from app.core.security import get_current_user_id
 from app.main import app
 from app.parsers import STATEMENT_PROVIDERS
-from app.repositories.institutions import normalize_name
+from app.repositories.institutions import list_institutions, normalize_name
 
 API = "app.api.admin_institutions"
 NOW = datetime(2026, 11, 20, tzinfo=timezone.utc)
@@ -186,6 +186,29 @@ def test_list_passes_filters_and_paging(client, admin, repo):
     assert r.json()["total"] == 1 and r.json()["page"] == 2
     kwargs = repo["list_institutions"].call_args.kwargs
     assert kwargs == {"search": "bank", "type": "bank", "status": "retired", "page": 2, "page_size": 20}
+
+
+def test_list_shows_recognised_layout(client, admin, repo):
+    """ab-318: the "Recognised layout" badge - an active statement layout reads it."""
+    repo["list_institutions"].return_value = ([institution(recognised_layout=True), institution()], 2)
+    items = client.get("/admin/institutions").json()["items"]
+    assert [i["recognised_layout"] for i in items] == [True, False]
+
+
+class CaptureConn:
+    def __init__(self):
+        self.sql = []
+
+    async def fetch(self, sql, *args):
+        self.sql.append(sql)
+        return [{**institution(recognised_layout=True), "total": 1}]
+
+
+async def test_list_query_reads_recognised_layout():
+    conn = CaptureConn()
+    items, total = await list_institutions(conn, search=None, type=None, status="all", page=1, page_size=10)
+    assert "statement_profiles" in conn.sql[0] and "AS recognised_layout" in conn.sql[0]
+    assert items[0]["recognised_layout"] is True and "total" not in items[0] and total == 1
 
 
 def test_list_defaults_and_bad_page_size(client, admin, repo):

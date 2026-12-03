@@ -42,8 +42,8 @@ async def list_institutions(
     args += [page_size, (page - 1) * page_size]
     rows = await conn.fetch(
         f"""
-        SELECT {_COLUMNS}, count(*) OVER () AS total
-        FROM institutions {clause}
+        SELECT {_COLUMNS}, {RECOGNISED_EXPR}, count(*) OVER () AS total
+        FROM institutions i {clause}
         ORDER BY (retired_at IS NOT NULL), type, lower(name)
         LIMIT ${len(args) - 1} OFFSET ${len(args)}
         """,
