@@ -84,6 +84,9 @@ class InstitutionOut(BaseModel):
     type: str
     regulator: str | None = None
     statements_uploadable: bool
+    # ab-318: an active statement layout reads this institution's statements
+    # (the "Recognised layout" badge). Only the list fills it in.
+    recognised_layout: bool = False
     is_active: bool
     retired_at: datetime | None = None
     created_at: datetime
