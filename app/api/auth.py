@@ -3,6 +3,7 @@ import secrets
 import smtplib
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
+from unicodedata import category
 from uuid import UUID
 
 import asyncpg
@@ -29,13 +30,16 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-def validate_password_size(password: str) -> str:
+def validate_new_password(password: str) -> str:
     if len(password.encode("utf-8")) > 72:
-        raise ValueError("Password must be at most 72 bytes")
+        raise ValueError("Password is too long")
+    for character_type, label in (("Lu", "an uppercase letter"), ("Ll", "a lowercase letter"), ("Nd", "a number")):
+        if not any(category(character) == character_type for character in password):
+            raise ValueError(f"Password must have {label}")
     return password
 
 
-NewPassword = Annotated[str, Field(min_length=15, max_length=72), AfterValidator(validate_password_size)]
+NewPassword = Annotated[str, Field(min_length=8, max_length=72), AfterValidator(validate_new_password)]
 INVALID_RESET_LINK = "Invalid or expired reset link"
 
 
