@@ -44,17 +44,36 @@ def next_repayment_date(
     return result if ends is None or result <= ends else None
 
 
+def final_scheduled_payment_date(frequency: str | None, anchor: date | None, count: int | None) -> date | None:
+    """The last scheduled instalment, inclusive of the explicitly supplied first date."""
+    if anchor is None or frequency is None:
+        return None
+    if frequency == "once":
+        return anchor
+    if count is None:
+        return None
+    days = {"daily": 1, "weekly": 7, "fortnightly": 14}.get(frequency)
+    if days:
+        return anchor + timedelta(days=(count - 1) * days)
+    months = {"monthly": 1, "quarterly": 3, "yearly": 12}[frequency]
+    month = anchor.year * 12 + anchor.month - 1 + (count - 1) * months
+    return _month_date(month // 12, month % 12 + 1, anchor.day)
+
+
 # A bank/mobile account linked to a loan contains ordinary cash transactions.
 # Only a dedicated debt ledger or its exact loan sub-ledger has a debt balance.
 # Replaying from the latest statement opening avoids guessing the order of rows
 # on the same date. Older imports without an opening use their reported balance.
+# A user-entered opening represents the close of its date. Only activity strictly
+# after it can change the balance; a newer debt statement takes over as the anchor.
 _LIST_LOANS = """
     SELECT l.id, l.kind, l.status, l.name, COALESCE(i.name, l.lender_other) AS lender_name,
-           l.currency, l.amount, l.repayment_frequency, l.repayment_weekday,
+           l.currency, l.amount, l.tracking_mode, l.opening_balance, l.opening_balance_date,
+           l.next_payment_on, l.payments_remaining, l.instalment, l.repayment_frequency, l.repayment_weekday,
            l.repayment_day_of_month, l.repayment_date, l.ends_on,
            COALESCE(l.starts_on, l.created_at::date) AS starts_on, CURRENT_DATE AS today,
            CASE WHEN l.status = 'paid_off' THEN 0.00
-                ELSE GREATEST(0.00, COALESCE(snapshot.balance,
+                ELSE GREATEST(0.00, COALESCE(snapshot.balance, l.opening_balance,
                      CASE WHEN l.kind = 'loan' THEN l.amount ELSE 0.00 END)
                      + COALESCE(activity.change, 0)) END AS balance
     FROM loans l
@@ -68,6 +87,7 @@ _LIST_LOANS = """
         WHERE ((t.account_id = l.ledger_account_id AND owner.account_type = l.kind AND t.sub_ledger_id IS NULL)
                 OR (sl.id = l.linked_sub_ledger_id AND sl.role = 'loan'))
           AND t.source = 'statement' AND t.currency = l.currency
+          AND (l.opening_balance_date IS NULL OR t.txn_date > l.opening_balance_date)
           AND t.balance_after IS NOT NULL AND t.txn_date <= CURRENT_DATE
         ORDER BY t.txn_date DESC, t.created_at DESC, t.id DESC
         LIMIT 1
@@ -81,6 +101,8 @@ _LIST_LOANS = """
         WHERE si.account_id = last_row.account_id
           AND ((last_row.sub_ledger_id IS NULL AND si.opening_balance IS NOT NULL)
                OR sis.opening_balance IS NOT NULL)
+          AND (l.opening_balance_date IS NULL
+               OR COALESCE(sis.opening_balance_date, si.opening_balance_date) > l.opening_balance_date)
           AND COALESCE(sis.opening_balance_date, si.opening_balance_date) <= last_row.txn_date
         ORDER BY day DESC, si.created_at DESC
         LIMIT 1
@@ -106,7 +128,7 @@ _LIST_LOANS = """
         JOIN accounts a ON a.id = t.account_id AND a.user_id = l.user_id
         WHERE al.loan_id = l.id AND al.original_currency = l.currency
           AND t.txn_date <= CURRENT_DATE
-          AND (snapshot.through_day IS NULL OR t.txn_date > snapshot.through_day)
+          AND t.txn_date > COALESCE(snapshot.through_day, l.opening_balance_date, '-infinity'::date)
     ) activity ON true
     WHERE l.user_id = $1 AND ($2::text IS NULL OR l.kind = $2)
       AND ($3::text IS NULL OR l.status = $3)
@@ -121,13 +143,23 @@ async def list_loans(pool: asyncpg.Pool, *, user_id: UUID, kind: str | None, sta
         balance = row["balance"]
         amount = row["amount"]
         progress = None
-        if row["kind"] == "loan":
+        if row["kind"] == "loan" and amount is not None:
             progress = max(Decimal(0), (amount - balance) * 100 / amount).quantize(Decimal("0.01"))
+        anchor = row["next_payment_on"]
+        frequency = row["repayment_frequency"]
+        final_date = final_scheduled_payment_date(frequency, anchor, row["payments_remaining"])
+        if frequency == "once" and anchor is None:
+            final_date = row["repayment_date"]
         next_due = None
         if row["status"] == "active" and balance > 0:
+            ends = row["ends_on"]
+            if final_date and (ends is None or final_date < ends):
+                ends = final_date
             next_due = next_repayment_date(
-                row["repayment_frequency"], starts=row["starts_on"], today=row["today"], ends=row["ends_on"],
-                day=row["repayment_day_of_month"], weekday=row["repayment_weekday"], due=row["repayment_date"],
+                frequency, starts=anchor or row["starts_on"], today=row["today"], ends=ends,
+                day=anchor.day if anchor else row["repayment_day_of_month"],
+                weekday=anchor.isoweekday() if anchor else row["repayment_weekday"], due=anchor or row["repayment_date"],
             )
-        items.append({**row, "percent_paid_off": progress, "next_repayment_date": next_due})
+        items.append({**row, "percent_paid_off": progress, "next_repayment_date": next_due,
+                      "final_scheduled_payment_date": final_date})
     return items

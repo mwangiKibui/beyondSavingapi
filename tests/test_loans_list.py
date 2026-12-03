@@ -74,12 +74,16 @@ def test_returned_balance_progress_and_schedule(api, kind, status, balance, perc
                currency="KES", amount=Decimal("100.00"), balance=Decimal(balance),
                repayment_frequency="weekly", starts_on=D("2026-01-01"), ends_on=None,
                repayment_day_of_month=None, repayment_weekday=1, repayment_date=None, today=D("2026-01-10"))
+    row.update(tracking_mode="new", opening_balance=None, opening_balance_date=None, next_payment_on=None,
+               payments_remaining=None, instalment=None)
     pool.fetch.return_value = [row]
     response = client.get("/loans")
     assert response.status_code == 200
     assert response.json()["items"] == [dict(
         id=str(row["id"]), kind=kind, status=status, name=name, lender_name="Family",
         currency="KES", amount="100.00", balance=balance, percent_paid_off=percent, next_repayment_date=due,
+        tracking_mode="new", opening_balance=None, opening_balance_date=None, next_payment_on=None,
+        payments_remaining=None, final_scheduled_payment_date=None, repayment_frequency="weekly", instalment=None,
     )]
 
 
@@ -104,3 +108,31 @@ def test_database_failures(api):
     assert "database details" not in response.text
     app.dependency_overrides[get_pool] = lambda: None
     assert client.get("/loans").status_code == 503
+
+
+@pytest.mark.parametrize("frequency,anchor,count,today,next_due,last", [
+    ("monthly", "2025-01-31", 3, "2025-02-01", "2025-02-28", "2025-03-31"),
+    ("monthly", "2025-01-31", 2, "2025-03-01", None, "2025-02-28"),
+    ("fortnightly", "2026-01-05", 3, "2026-01-06", "2026-01-19", "2026-02-02"),
+    ("quarterly", "2025-01-31", 4, "2025-07-01", "2025-07-31", "2025-10-31"),
+    ("yearly", "2024-02-29", 5, "2026-02-28", "2026-02-28", "2028-02-29"),
+    ("daily", "2026-02-01", 3, "2026-02-04", None, "2026-02-03"),
+    ("weekly", "2026-02-01", None, "2026-02-04", "2026-02-08", None),
+    ("once", "2026-02-01", None, "2026-02-02", None, "2026-02-01"),
+    (None, None, None, "2026-02-01", None, None),
+])
+def test_existing_loan_schedule_with_unknown_original(api, frequency, anchor, count, today, next_due, last):
+    client, pool, _ = api
+    pool.fetch.return_value = [dict(
+        id=uuid4(), kind="loan", status="active", name=None, lender_name="Family",
+        currency="KES", amount=None, balance=Decimal("100.00"), repayment_frequency=frequency,
+        starts_on=D("2025-01-01"), ends_on=None, repayment_day_of_month=None, repayment_weekday=None,
+        repayment_date=None, today=D(today), tracking_mode="existing", opening_balance=Decimal("120.00"),
+        opening_balance_date=D("2025-01-01"), next_payment_on=D(anchor) if anchor else None, payments_remaining=count, instalment=None,
+    )]
+    item = client.get("/loans").json()["items"][0]
+    assert item["amount"] is None and item["percent_paid_off"] is None
+    assert item["balance"] == "100.00" and item["opening_balance"] == "120.00"
+    assert item["next_repayment_date"] == next_due
+    assert item["final_scheduled_payment_date"] == last
+    assert item["payments_remaining"] == count and item["status"] == "active"

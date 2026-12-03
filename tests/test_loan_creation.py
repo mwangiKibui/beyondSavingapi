@@ -61,6 +61,8 @@ class Connection:
             return {
                 "id": uuid4(), "kind": kind, "name": name, "institution_id": institution,
                 "lender_other": other, "currency": currency, "amount": amount, "status": "active",
+                "tracking_mode": rest[-8], "opening_balance": rest[-7], "opening_balance_date": rest[-6],
+                "next_payment_on": rest[-5], "payments_remaining": rest[-4], "repayment_frequency": rest[3],
                 "ledger_account_id": rest[-3], "linked_account_id": rest[-2], "linked_sub_ledger_id": rest[-1],
             }
         raise AssertionError(sql)
@@ -173,3 +175,32 @@ def test_standalone_loan_without_custom_name(client_db, name_field):
     assert result.status_code == 201, result.text
     assert result.json()["name"] is None
     assert db.writes[0][1][1] == "Village Chama · KES 5,000.00"
+
+
+def test_existing_loan_without_original_amount_uses_opening_balance(client_db):
+    client, db = client_db
+    result = client.post("/loans", json={
+        "lender_other": "Chama", "tracking_mode": "existing", "opening_balance": "500.00",
+        "opening_balance_date": "2026-01-01", "next_payment_on": "2026-01-31",
+        "repayment_frequency": "monthly", "payments_remaining": 3,
+    })
+    assert result.status_code == 201, result.text
+    assert result.json()["amount"] is None
+    assert result.json()["opening_balance"] == "500.00"
+    assert result.json()["final_scheduled_payment_date"] == "2026-03-31"
+    assert "Chama · KES 500.00" in db.writes[0][1]
+
+
+@pytest.mark.parametrize("terms", [
+    {"tracking_mode": "existing", "opening_balance": 100},
+    {"tracking_mode": "existing", "opening_balance_date": "2025-01-01"},
+    {"tracking_mode": "existing", "opening_balance": 0, "opening_balance_date": "2026-01-31"},
+    {"opening_balance": 100, "opening_balance_date": "2026-01-31"},
+    {"payments_remaining": 0}, {"payments_remaining": 2}, {"next_payment_on": "2026-01-01"},
+    {"next_payment_on": "2026-02-01", "payments_remaining": 1201, "repayment_frequency": "monthly"},
+    {"next_payment_on": "2026-02-01", "payments_remaining": 2, "repayment_frequency": "once"},
+])
+def test_incomplete_balance_or_schedule_is_rejected(client_db, terms):
+    client, db = client_db
+    assert client.post("/loans", json={**BASIC, **terms}).status_code == 422
+    assert not db.writes

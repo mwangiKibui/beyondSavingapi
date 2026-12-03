@@ -19,7 +19,8 @@ class LoanDB:
             "id": uuid4(), "name": "School fees", "kind": "loan", "currency": "KES",
             "status": "active", "amount": Decimal("4500"), "lender_other": "Chama",
             "institution_id": None, "ledger_account_id": uuid4(), "linked_account_id": None,
-            "linked_sub_ledger_id": None, "starts_on": date(2026, 1, 1), "repayment_frequency": "monthly",
+            "tracking_mode": "new", "opening_balance": None, "opening_balance_date": None,
+            "next_payment_on": None, "payments_remaining": None, "linked_sub_ledger_id": None, "starts_on": date(2026, 1, 1), "repayment_frequency": "monthly",
             "repayment_day_of_month": 15, "repayment_weekday": None, "repayment_date": None,
             "instalment": Decimal("550"), "ends_on": None, "interest_rate": None, "interest_method": None,
         }
@@ -185,3 +186,26 @@ def test_keep_custom_name_when_changing_amount_and_lender(resource):
     assert result.status_code == 200
     assert result.json()["name"] == "School fees"
     assert "School fees" in db.ledger_updates[-1]
+
+
+def test_patch_existing_terms_preserves_unknown_original_and_schedule(resource):
+    client, db, path = resource
+    result = client.patch(path, json={
+        "tracking_mode": "existing", "amount": None, "opening_balance": "300.00",
+        "opening_balance_date": "2026-04-30", "next_payment_on": "2026-05-31", "payments_remaining": 4,
+    })
+    assert result.status_code == 200, result.text
+    assert result.json()["final_scheduled_payment_date"] == "2026-08-31"
+    result = client.patch(path, json={"status": "paid_off"})
+    assert result.status_code == 200 and result.json()["amount"] is None
+    assert client.get(path).json()["payments_remaining"] == 4
+
+
+def test_existing_overdraft_retains_its_limit(resource):
+    client, db, path = resource
+    db.loan["kind"] = "overdraft"
+    result = client.patch(path, json={
+        "tracking_mode": "existing", "opening_balance": 800, "opening_balance_date": "2026-04-30",
+    })
+    assert result.status_code == 200 and result.json()["amount"] == "4500"
+    assert client.patch(path, json={"amount": None}).status_code == 422
