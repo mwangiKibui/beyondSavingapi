@@ -22,6 +22,7 @@ from app.api import (
     money_plans,
     notifications,
     reports,
+    loans,
     search,
     statement_imports,
     statement_layouts,
@@ -97,6 +98,7 @@ app.include_router(institutions.router)
 app.include_router(money_plans.router)
 app.include_router(notifications.router)
 app.include_router(reports.router)
+app.include_router(loans.router)
 app.include_router(search.router)
 app.include_router(statement_imports.router)
 app.include_router(statement_layouts.router)

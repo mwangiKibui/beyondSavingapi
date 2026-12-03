@@ -1,0 +1,133 @@
+from calendar import monthrange
+from datetime import date, timedelta
+from decimal import Decimal
+from uuid import UUID
+
+import asyncpg
+
+
+def _month_date(year: int, month: int, day: int) -> date:
+    return date(year, month, min(day, monthrange(year, month)[1]))
+
+
+def next_repayment_date(
+    frequency: str | None, *, starts: date, today: date, ends: date | None = None,
+    day: int | None = None, weekday: int | None = None, due: date | None = None,
+) -> date | None:
+    """First scheduled date on or after today, within the loan term."""
+    target = max(starts, today)
+    if ends and target > ends:
+        return None
+    if frequency == "daily":
+        result = target
+    elif frequency in ("weekly", "fortnightly") and weekday is not None:
+        first = starts + timedelta(days=(weekday - starts.isoweekday()) % 7)
+        interval = 14 if frequency == "fortnightly" else 7
+        result = target + timedelta(days=(first - target).days % interval)
+    elif frequency in ("monthly", "quarterly") and day is not None:
+        interval = 3 if frequency == "quarterly" else 1
+        start_month = starts.year * 12 + starts.month - 1
+        target_month = target.year * 12 + target.month - 1
+        month = target_month + (start_month - target_month) % interval
+        result = _month_date(month // 12, month % 12 + 1, day)
+        if result < target:
+            month += interval
+            result = _month_date(month // 12, month % 12 + 1, day)
+    elif frequency == "yearly" and due is not None:
+        result = _month_date(target.year, due.month, due.day)
+        if result < target:
+            result = _month_date(target.year + 1, due.month, due.day)
+    elif frequency == "once" and due is not None and due >= target:
+        result = due
+    else:
+        return None
+    return result if ends is None or result <= ends else None
+
+
+# A bank/mobile account linked to a loan contains ordinary cash transactions.
+# Only a dedicated debt ledger or its exact loan sub-ledger has a debt balance.
+# Replaying from the latest statement opening avoids guessing the order of rows
+# on the same date. Older imports without an opening use their reported balance.
+_LIST_LOANS = """
+    SELECT l.id, l.kind, l.status, l.name, COALESCE(i.name, l.lender_other) AS lender_name,
+           l.currency, l.amount, l.repayment_frequency, l.repayment_weekday,
+           l.repayment_day_of_month, l.repayment_date, l.ends_on,
+           COALESCE(l.starts_on, l.created_at::date) AS starts_on, CURRENT_DATE AS today,
+           CASE WHEN l.status = 'paid_off' THEN 0.00
+                ELSE GREATEST(0.00, COALESCE(snapshot.balance,
+                     CASE WHEN l.kind = 'loan' THEN l.amount ELSE 0.00 END)
+                     + COALESCE(activity.change, 0)) END AS balance
+    FROM loans l
+    LEFT JOIN institutions i ON i.id = l.institution_id
+    LEFT JOIN LATERAL (
+        SELECT t.account_id, t.sub_ledger_id, t.txn_date, t.balance_after, si.period_end
+        FROM transactions t
+        JOIN accounts owner ON owner.id = t.account_id AND owner.user_id = l.user_id
+        LEFT JOIN statement_imports si ON si.id = t.import_id
+        LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id AND sl.account_id = t.account_id
+        WHERE ((t.account_id = l.ledger_account_id AND owner.account_type = l.kind AND t.sub_ledger_id IS NULL)
+                OR (sl.id = l.linked_sub_ledger_id AND sl.role = 'loan'))
+          AND t.source = 'statement' AND t.currency = l.currency
+          AND t.balance_after IS NOT NULL AND t.txn_date <= CURRENT_DATE
+        ORDER BY t.txn_date DESC, t.created_at DESC, t.id DESC
+        LIMIT 1
+    ) last_row ON true
+    LEFT JOIN LATERAL (
+        SELECT COALESCE(sis.opening_balance, si.opening_balance) AS balance,
+               COALESCE(sis.opening_balance_date, si.opening_balance_date) AS day
+        FROM statement_imports si
+        LEFT JOIN statement_import_sub_ledgers sis
+          ON sis.import_id = si.id AND sis.sub_ledger_id = last_row.sub_ledger_id
+        WHERE si.account_id = last_row.account_id
+          AND ((last_row.sub_ledger_id IS NULL AND si.opening_balance IS NOT NULL)
+               OR sis.opening_balance IS NOT NULL)
+          AND COALESCE(sis.opening_balance_date, si.opening_balance_date) <= last_row.txn_date
+        ORDER BY day DESC, si.created_at DESC
+        LIMIT 1
+    ) anchor ON true
+    LEFT JOIN LATERAL (
+        SELECT CASE WHEN anchor.day IS NULL THEN last_row.balance_after ELSE
+            anchor.balance + (SELECT SUM(CASE t.direction WHEN 'in' THEN t.amount ELSE -t.amount END)
+                FROM transactions t WHERE t.account_id = last_row.account_id
+                  AND t.sub_ledger_id IS NOT DISTINCT FROM last_row.sub_ledger_id
+                  AND t.currency = l.currency AND t.source = 'statement'
+                  AND t.txn_date BETWEEN anchor.day AND last_row.txn_date)
+            END AS balance,
+            LEAST(CURRENT_DATE, GREATEST(last_row.txn_date, last_row.period_end)) AS through_day
+        WHERE last_row.txn_date IS NOT NULL
+    ) snapshot ON true
+    LEFT JOIN LATERAL (
+        SELECT SUM(CASE
+            WHEN al.loan_role IN ('repayment', 'overdraft_repayment') THEN -al.original_amount
+            WHEN l.kind = 'overdraft' AND al.loan_role = 'payout' THEN al.original_amount
+            ELSE 0 END) AS change
+        FROM allocations al
+        JOIN transactions t ON t.id = al.transaction_id
+        JOIN accounts a ON a.id = t.account_id AND a.user_id = l.user_id
+        WHERE al.loan_id = l.id AND al.original_currency = l.currency
+          AND t.txn_date <= CURRENT_DATE
+          AND (snapshot.through_day IS NULL OR t.txn_date > snapshot.through_day)
+    ) activity ON true
+    WHERE l.user_id = $1 AND ($2::text IS NULL OR l.kind = $2)
+      AND ($3::text IS NULL OR l.status = $3)
+    ORDER BY lower(l.name), l.id
+"""
+
+
+async def list_loans(pool: asyncpg.Pool, *, user_id: UUID, kind: str | None, status: str | None) -> list[dict]:
+    rows = await pool.fetch(_LIST_LOANS, user_id, kind, status)
+    items = []
+    for row in rows:
+        balance = row["balance"]
+        amount = row["amount"]
+        progress = None
+        if row["kind"] == "loan":
+            progress = max(Decimal(0), (amount - balance) * 100 / amount).quantize(Decimal("0.01"))
+        next_due = None
+        if row["status"] == "active" and balance > 0:
+            next_due = next_repayment_date(
+                row["repayment_frequency"], starts=row["starts_on"], today=row["today"], ends=row["ends_on"],
+                day=row["repayment_day_of_month"], weekday=row["repayment_weekday"], due=row["repayment_date"],
+            )
+        items.append({**row, "percent_paid_off": progress, "next_repayment_date": next_due})
+    return items
