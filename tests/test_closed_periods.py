@@ -164,9 +164,9 @@ def test_close_unknown_statement_is_404(client, fake_user, fake_pool, stored):
         ({"fully_allocated_count": 2, "partly_allocated_count": 1}, 422, "1 line is still to allocate"),
         ({"fully_allocated_count": 0, "not_allocated_count": 3}, 422, "3 lines are still to allocate"),
         ({"reviewed_at": None}, 422, "Finish this import first"),
-        ({"status": "failed"}, 422, "Only a statement with a known period can be closed"),
-        ({"period_end": None}, 422, "Only a statement with a known period can be closed"),
-        ({"closed_at": datetime(2026, 2, 3, tzinfo=timezone.utc)}, 409, "This period is already closed"),
+        ({"status": "failed"}, 422, "Only a statement with a known period can be locked"),
+        ({"period_end": None}, 422, "Only a statement with a known period can be locked"),
+        ({"closed_at": datetime(2026, 2, 3, tzinfo=timezone.utc)}, 409, "This period is already locked"),
     ],
 )
 def test_close_refusals(client, fake_user, fake_pool, stored, extra, code, detail):
@@ -174,6 +174,18 @@ def test_close_refusals(client, fake_user, fake_pool, stored, extra, code, detai
     response = client.post(f"/statement-imports/{IMPORT}/close")
     assert response.status_code == code and response.json()["detail"] == detail
     closed_repo.close_period.assert_not_awaited()
+
+
+def test_lock_with_outstanding_rows_requires_current_count(client, fake_user, fake_pool, stored):
+    stored["item"] = item(fully_allocated_count=1, not_allocated_count=1, partly_allocated_count=1)
+    url = f"/statement-imports/{IMPORT}/close"
+    assert client.post(url, params={"confirmed_unallocated_count": 1}).status_code == 422
+    closed_repo.close_period.assert_not_awaited()
+    response = client.post(url, params={"confirmed_unallocated_count": 2})
+    assert response.status_code == 200
+    assert response.json()["closed_at"]
+    assert response.json()["not_allocated_count"] == 1
+    assert response.json()["partly_allocated_count"] == 1
 
 
 def test_a_close_that_lost_a_race_is_409(client, fake_user, fake_pool, stored, monkeypatch):
@@ -207,7 +219,7 @@ def test_reopen_a_closed_statement(client, fake_user, fake_pool, stored):
 
 def test_reopen_an_open_statement_is_409(client, fake_user, fake_pool, stored):
     response = client.post(f"/statement-imports/{IMPORT}/reopen")
-    assert response.status_code == 409 and response.json()["detail"] == "This period isn't closed"
+    assert response.status_code == 409 and response.json()["detail"] == "This period isn't locked"
 
 
 def test_reopen_unknown_statement_is_404(client, fake_user, fake_pool, stored):

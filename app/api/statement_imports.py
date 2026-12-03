@@ -1275,12 +1275,11 @@ class LinesStillToAllocate(Exception):
 @router.post("/{import_id}/close", response_model=StatementImportListItem)
 async def close_period_endpoint(
     import_id: UUID,
+    confirmed_unallocated_count: int = Query(default=0, ge=0),
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
 ) -> dict:
-    """Closes the statement's period once the import is finished and every
-    line dated in it is fully allocated ("No allocation" counts). While it
-    is closed, nothing dated in it can change."""
+    """Lock a finished period after confirming the current number of outstanding rows."""
     _require_pool(pool)
     try:
         async with pool.acquire() as conn:
@@ -1289,22 +1288,22 @@ async def close_period_endpoint(
                 if item is None:
                     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Statement import not found")
                 if item["closed_at"] is not None:
-                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This period is already closed")
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This period is already locked")
                 if item["status"] != "parsed" or item["period_start"] is None or item["period_end"] is None:
                     raise HTTPException(
                         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                        detail="Only a statement with a known period can be closed",
+                        detail="Only a statement with a known period can be locked",
                     )
                 if item["reviewed_at"] is None:
                     raise HTTPException(
                         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Finish this import first"
                     )
                 left = (item["lines_count"] or 0) - (item["fully_allocated_count"] or 0)
-                if left:
+                if left and left != confirmed_unallocated_count:
                     raise LinesStillToAllocate(left)
                 closed = await closed_periods_repo.close_period(conn, statement_import=item, user_id=user_id)
                 if closed is None:
-                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This period is already closed")
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This period is already locked")
                 item = await get_import_item(conn, import_id=import_id, user_id=user_id)
     except LinesStillToAllocate as exc:
         noun = "line is" if exc.count == 1 else "lines are"
@@ -1337,7 +1336,7 @@ async def reopen_period_endpoint(
                 if item is None:
                     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Statement import not found")
                 if not await closed_periods_repo.reopen_period(conn, import_id=import_id, user_id=user_id):
-                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This period isn't closed")
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This period isn't locked")
                 item = await get_import_item(conn, import_id=import_id, user_id=user_id)
     except HTTPException:
         raise

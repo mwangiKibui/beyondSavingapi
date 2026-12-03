@@ -13,7 +13,7 @@ import asyncpg
 from app.repositories import closed_periods as repo
 from app.services.allocations import AllocationRejected
 
-CLOSED_PERIOD = "This changes a closed period - reopen it first"
+CLOSED_PERIOD = "Unlock this period before changing its transactions or allocations."
 
 
 class PeriodClosed(AllocationRejected):
