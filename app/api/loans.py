@@ -12,6 +12,7 @@ from app.api.loan_creation import Frequency, TrackingMode
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.security import get_current_user_id
+from app.repositories.loan_activity import get_loan_activity
 from app.repositories.loans import list_loans
 
 logger = logging.getLogger(__name__)
@@ -62,3 +63,43 @@ async def list_loans_endpoint(
         logger.exception("Could not list loans for user %s", user_id)
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=GENERIC_ERROR_MESSAGE) from None
     return {"items": items}
+
+
+class LoanActivityItem(BaseModel):
+    transaction_id: UUID
+    txn_date: date
+    description: str | None
+    direction: Literal["in", "out"]
+    kind: Literal["repayment", "overdraft_repayment", "payout", "charge", "statement"]
+    amount: Decimal
+    currency: str
+
+
+class LoanActivityResponse(BaseModel):
+    items: list[LoanActivityItem]
+    total: int
+    interest_paid: Decimal | None
+    projected_end_date: date | None
+
+
+@router.get("/loans/{loan_id}/activity", response_model=LoanActivityResponse)
+async def loan_activity_endpoint(
+    loan_id: UUID,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=2_147_483_647),
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    """Recent recorded activity and identifiable interest paid, in the loan's currency."""
+    if pool is None:
+        logger.error("Database pool unavailable")
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, detail=GENERIC_ERROR_MESSAGE)
+    try:
+        async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+            result = await get_loan_activity(conn, user_id=user_id, loan_id=loan_id, limit=limit, offset=offset)
+    except Exception:
+        logger.exception("Could not load loan activity for loan %s, user %s", loan_id, user_id)
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, detail=GENERIC_ERROR_MESSAGE) from None
+    if result is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Loan not found.")
+    return result
