@@ -23,6 +23,9 @@ SAMPLE_ITEM = {
     "import_id": None,
     "sub_ledger_id": None,
     "sub_ledger_name": None,
+    "category_names": ["Groceries"],
+    "transfer_names": ["Loan Repayment"],
+    "has_no_category": True,
 }
 
 

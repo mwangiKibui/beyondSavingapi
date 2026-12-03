@@ -404,6 +404,9 @@ async def list_transactions(
                 t.id, t.account_id, t.txn_date, t.amount, t.currency, t.direction,
                 t.counterparty, t.description, t.balance_after, t.import_id,
                 t.sub_ledger_id, sl.name AS sub_ledger_name,
+                COALESCE(alloc.category_names, ARRAY[]::text[]) AS category_names,
+                COALESCE(alloc.transfer_names, ARRAY[]::text[]) AS transfer_names,
+                COALESCE(alloc.has_no_category, false) AND t.handled_as IS NULL AS has_no_category,
                 CASE
                     WHEN COALESCE(alloc.total, 0) >= t.amount THEN 'reconciled'
                     WHEN COALESCE(alloc.total, 0) > 0 THEN 'partial'
@@ -413,7 +416,14 @@ async def list_transactions(
             JOIN accounts a ON a.id = t.account_id
             LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
             LEFT JOIN LATERAL (
-                SELECT SUM(al.original_amount) AS total FROM allocations al WHERE al.transaction_id = t.id
+                SELECT SUM(al.original_amount) AS total,
+                       array_agg(DISTINCT c.name ORDER BY c.name) FILTER (WHERE c.name IS NOT NULL) AS category_names,
+                       array_agg(DISTINCT tr.name ORDER BY tr.name) FILTER (WHERE tr.name IS NOT NULL) AS transfer_names,
+                       bool_or(al.category_id IS NULL AND al.transfer_reason_id IS NULL) AS has_no_category
+                FROM allocations al
+                LEFT JOIN categories c ON c.id = al.category_id
+                LEFT JOIN transfer_reasons tr ON tr.id = al.transfer_reason_id
+                WHERE al.transaction_id = t.id
             ) alloc ON true
             WHERE a.user_id = $1
               AND (
