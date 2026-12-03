@@ -23,7 +23,7 @@ def fake_pool():
 
 def test_rejects_missing_token(client):
     response = client.post(
-        "/auth/password-reset/confirm", json={"token": "", "new_password": "password123"}
+        "/auth/password-reset/confirm", json={"token": "", "new_password": "long-test-password123"}
     )
     assert response.status_code == 422
 
@@ -46,7 +46,7 @@ def test_rejects_password_over_72_bytes(client):
 def test_returns_503_when_db_unreachable(client):
     response = client.post(
         "/auth/password-reset/confirm",
-        json={"token": "sometoken", "new_password": "password123"},
+        json={"token": "sometoken", "new_password": "long-test-password123"},
     )
     assert response.status_code == 503
 
@@ -57,7 +57,7 @@ def test_invalid_or_expired_token_returns_400(client, monkeypatch, fake_pool):
 
     response = client.post(
         "/auth/password-reset/confirm",
-        json={"token": "bad-token", "new_password": "password123"},
+        json={"token": "bad-token", "new_password": "long-test-password123"},
     )
 
     assert response.status_code == 400
@@ -70,7 +70,7 @@ def test_valid_token_resets_the_password(client, monkeypatch, fake_pool):
 
     response = client.post(
         "/auth/password-reset/confirm",
-        json={"token": "good-token", "new_password": "password123"},
+        json={"token": "good-token", "new_password": "long-test-password123"},
     )
 
     assert response.status_code == 200
@@ -80,5 +80,5 @@ def test_valid_token_resets_the_password(client, monkeypatch, fake_pool):
     _, kwargs = mock_consume.call_args
     assert kwargs["token"] == "good-token"
     # New password must be hashed before reaching the repository.
-    assert kwargs["new_password_hash"] != "password123"
-    assert bcrypt.checkpw(b"password123", kwargs["new_password_hash"].encode())
+    assert kwargs["new_password_hash"] != "long-test-password123"
+    assert bcrypt.checkpw(b"long-test-password123", kwargs["new_password_hash"].encode())

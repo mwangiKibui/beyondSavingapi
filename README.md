@@ -171,3 +171,14 @@ Config is centralized in `app.core.config.Settings`, loaded once via
 `get_settings()`. Values come from the process environment (set by
 docker-compose's `environment:` block in dev) with `.env` as a fallback
 for running outside Docker.
+
+## Password reset email
+
+With Docker Compose running, request a reset for a local user and open the
+Mailpit inbox at http://localhost:8025. Set `FRONTEND_URL` if your UI runs on
+another port. Reset requests return the same response for every address.
+
+For a deployed SMTP relay such as Postmark, set `SMTP_HOST`, `SMTP_PORT`,
+`SMTP_STARTTLS=true`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM`
+using the relay's credentials and verified sender. Use the deployed UI URL
+for `FRONTEND_URL`.
