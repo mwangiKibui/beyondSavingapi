@@ -15,22 +15,41 @@ class CurrencyMismatch(Exception):
     """Linked debt and the account it is read from must use the same currency."""
 
 
+LOAN_COLUMNS = """
+    id, kind, name, institution_id, lender_other, currency, amount, total_to_repay, interest_rate, interest_method,
+    instalment, repayment_frequency, repayment_day_of_month, repayment_weekday, repayment_date,
+    starts_on, ends_on, tracking_mode, opening_balance, opening_balance_date, next_payment_on, payments_remaining,
+    ledger_account_id, linked_account_id, linked_sub_ledger_id, status
+"""
+
+
+async def _active_lender(conn: asyncpg.Connection, institution_id: UUID) -> str:
+    name = await conn.fetchval(
+        "SELECT name FROM institutions WHERE id = $1 AND retired_at IS NULL FOR SHARE", institution_id,
+    )
+    if name is None:
+        raise LoanSourceNotFound("Lender not found.")
+    return name
+
+
+def _ledger_nickname(name: str | None, lender: str, currency: str, amount: Decimal) -> str:
+    return name or f"{lender} · {currency} {amount:,.2f}"
+
+
 async def create_loan(
-    pool: asyncpg.Pool, *, user_id: UUID, kind: str, name: str, institution_id: UUID | None,
-    lender_other: str | None, currency: str | None, amount: Decimal, interest_rate: Decimal | None,
+    pool: asyncpg.Pool, *, user_id: UUID, kind: str, name: str | None, institution_id: UUID | None,
+    lender_other: str | None, currency: str | None, amount: Decimal | None, interest_rate: Decimal | None,
     interest_method: str | None, instalment: Decimal | None, repayment_frequency: str | None,
     repayment_day_of_month: int | None, repayment_weekday: int | None, repayment_date: date | None,
     starts_on: date | None, ends_on: date | None, linked_account_id: UUID | None, linked_sub_ledger_id: UUID | None,
+    total_to_repay: Decimal | None = None,
+    tracking_mode: str = "new", opening_balance: Decimal | None = None, opening_balance_date: date | None = None,
+    next_payment_on: date | None = None, payments_remaining: int | None = None,
 ) -> dict:
     async with pool.acquire() as conn, conn.transaction():
         provider = lender_other
         if institution_id is not None:
-            provider = await conn.fetchval(
-                "SELECT name FROM institutions WHERE id = $1 AND retired_at IS NULL FOR SHARE",
-                institution_id,
-            )
-            if provider is None:
-                raise LoanSourceNotFound("Lender not found.")
+            provider = await _active_lender(conn, institution_id)
 
         ledger_id = None
         if linked_account_id or linked_sub_ledger_id:
@@ -58,31 +77,70 @@ async def create_loan(
             await conn.execute("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE", user_id)
             await enforce_limit(conn, user_id, ACCOUNTS_MAX)
             # Internal ledgers need a distinct number, even for two loans from the same lender.
+            nickname = _ledger_nickname(name, provider, currency, amount or opening_balance)
             ledger_id = await conn.fetchval(
                 """
                 INSERT INTO accounts (user_id, nickname, account_type, provider, account_number, currency)
                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id
                 """,
-                user_id, name, kind, provider, str(uuid4()), currency,
+                user_id, nickname, kind, provider, str(uuid4()), currency,
             )
         row = await conn.fetchrow(
-            """
+            f"""
             INSERT INTO loans_all (
                 user_id, kind, name, institution_id, lender_other, currency, amount,
                 interest_rate, interest_method, instalment, repayment_frequency,
                 repayment_day_of_month, repayment_weekday, repayment_date, starts_on, ends_on,
+                total_to_repay, tracking_mode, opening_balance, opening_balance_date, next_payment_on, payments_remaining,
                 ledger_account_id, linked_account_id, linked_sub_ledger_id
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                $17, $18, $19, $20, $21, $22, $23, $24, $25
             )
-            RETURNING id, kind, name, institution_id, lender_other, currency, amount,
-                interest_rate, interest_method, instalment, repayment_frequency,
-                repayment_day_of_month, repayment_weekday, repayment_date, starts_on, ends_on,
-                ledger_account_id, linked_account_id, linked_sub_ledger_id, status
+            RETURNING {LOAN_COLUMNS}
             """,
             user_id, kind, name, institution_id, lender_other, currency, amount,
             interest_rate, interest_method, instalment, repayment_frequency,
             repayment_day_of_month, repayment_weekday, repayment_date, starts_on, ends_on,
+            total_to_repay, tracking_mode, opening_balance, opening_balance_date, next_payment_on, payments_remaining,
             ledger_id, linked_account_id, linked_sub_ledger_id,
         )
         return dict(row)
+
+
+async def get_loan_terms(conn, *, loan_id: UUID, user_id: UUID, lock: bool = False) -> dict | None:
+    sql = f"SELECT {LOAN_COLUMNS} FROM loans WHERE id = $1 AND user_id = $2"
+    if lock:
+        sql += " FOR UPDATE"
+    row = await conn.fetchrow(sql, loan_id, user_id)
+    return dict(row) if row is not None else None
+
+
+async def save_loan_terms(
+    conn: asyncpg.Connection, *, loan_id: UUID, user_id: UUID, current: dict, changes: dict,
+) -> None:
+    # Field names here are keys of the validated UpdateLoanRequest. All values are bound parameters.
+    provider = changes.get("lender_other")
+    if changes.get("institution_id"):
+        provider = await _active_lender(conn, changes["institution_id"])
+    assignments = ", ".join(f"{field} = ${n}" for n, field in enumerate(changes, start=3))
+    await conn.execute(
+        f"UPDATE loans SET {assignments}, updated_at = now() WHERE id = $1 AND user_id = $2",
+        loan_id, user_id, *changes.values(),
+    )
+    if not current["ledger_account_id"]:
+        return
+    name = changes.get("name", current["name"])
+    fallback_amount_changed = name is None and ("amount" in changes or "opening_balance" in changes)
+    if "name" in changes or provider is not None or fallback_amount_changed:
+        lender = provider or current["lender_other"]
+        if not name and lender is None:
+            # Existing loans can still point to an institution retired since creation.
+            lender = await conn.fetchval("SELECT name FROM institutions WHERE id = $1", current["institution_id"])
+        amount = changes.get("amount", current["amount"]) or changes.get("opening_balance", current["opening_balance"])
+        nickname = _ledger_nickname(name, lender, current["currency"], amount)
+        await conn.execute(
+            """UPDATE accounts SET nickname = $3, provider = COALESCE($4, provider), updated_at = now()
+               WHERE id = $1 AND user_id = $2""",
+            current["ledger_account_id"], user_id, nickname, provider,
+        )

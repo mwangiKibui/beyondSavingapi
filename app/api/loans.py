@@ -8,6 +8,7 @@ import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 
+from app.api.loan_creation import Frequency, TrackingMode
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.security import get_current_user_id
@@ -23,10 +24,19 @@ class LoanListItem(BaseModel):
     id: UUID
     kind: LoanKind
     status: LoanStatus
-    name: str
+    name: str | None
     lender_name: str
     currency: str
-    amount: Decimal
+    amount: Decimal | None
+    total_to_repay: Decimal | None
+    tracking_mode: TrackingMode
+    opening_balance: Decimal | None
+    opening_balance_date: date | None
+    next_payment_on: date | None
+    repayment_frequency: Frequency | None
+    instalment: Decimal | None
+    payments_remaining: int | None
+    final_scheduled_payment_date: date | None
     balance: Decimal
     percent_paid_off: Decimal | None
     next_repayment_date: date | None
