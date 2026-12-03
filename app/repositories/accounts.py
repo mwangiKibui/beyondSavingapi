@@ -80,6 +80,10 @@ def _book_balance_joins(as_of_expr: str) -> str:
 """
 
 
+# Standalone debt ledgers are managed through Loans. A bank or M-Pesa
+# account linked to a loan still contributes its own balance.
+_CASH_ACCOUNT = "a.account_type NOT IN ('loan', 'overdraft')"
+
 _BOOK_BALANCE_JOINS = _book_balance_joins("CURRENT_DATE")
 _BOOK_BALANCE_EXPR = "COALESCE(sub_ledger_balance.total, COALESCE(anchor.opening_balance, 0) + direct_net.net)"
 
@@ -280,6 +284,7 @@ async def list_accounts(
             {_UPLOADABLE_JOIN}
             WHERE a.user_id = $1
               AND a.is_active = true
+              AND {_CASH_ACCOUNT}
               AND ($2::text IS NULL OR a.nickname ILIKE '%' || $2 || '%')
               AND ($3::text IS NULL OR a.account_type = $3)
               AND ($4::text IS NULL OR a.currency = $4)
@@ -326,6 +331,7 @@ async def get_currency_summary(pool: asyncpg.Pool, *, user_id: UUID) -> list[dic
         {_BOOK_BALANCE_JOINS}
         WHERE a.user_id = $1
           AND a.is_active = true
+          AND {_CASH_ACCOUNT}
         GROUP BY a.currency
         ORDER BY a.currency
         """,
