@@ -82,8 +82,14 @@ class TransactionListItem(BaseModel):
     sub_ledger_name: str | None = None
 
 
+class TransactionListRow(TransactionListItem):
+    category_names: list[str] = Field(default_factory=list)
+    transfer_names: list[str] = Field(default_factory=list)
+    has_no_category: bool = False
+
+
 class TransactionListResponse(BaseModel):
-    items: list[TransactionListItem]
+    items: list[TransactionListRow]
     total: int
     page: int
     page_size: int

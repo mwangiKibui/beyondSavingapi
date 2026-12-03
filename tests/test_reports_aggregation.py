@@ -688,6 +688,20 @@ def test_build_transaction_statement_reconciled_category_only_set_when_reconcile
     assert statement["rows"][1]["reconciled_category"] is None
 
 
+def test_statement_preserves_mixed_splits_even_when_only_partly_allocated():
+    row = _statement_row(
+        txn_amount=Decimal("100.00"), allocated_total=Decimal("60.00"),
+        category_names=["Groceries"], transfer_names=["Loan Repayment"], has_no_category=True,
+    )
+    result = build_transaction_statement([row], from_date=None, to_date=None, status_filter=None)["rows"][0]
+    assert result["status"] == "unreconciled"
+    assert result["partly_allocated"] is True
+    assert result["category_names"] == ["Groceries"]
+    assert result["transfer_names"] == ["Loan Repayment"]
+    assert result["has_no_category"] is True
+    assert result["reconciled_category"] is None
+
+
 def test_build_transaction_statement_reconciled_category_joins_categories_and_transfers():
     rows = [
         _statement_row(

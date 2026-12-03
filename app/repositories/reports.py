@@ -664,6 +664,7 @@ async def fetch_transaction_statement_rows(pool: asyncpg.Pool, *, user_id: UUID,
             t.counterparty,
             t.balance_after,
             COALESCE(alloc.total, 0) AS allocated_total,
+            COALESCE(alloc.has_no_category, false) AND t.handled_as IS NULL AS has_no_category,
             COALESCE(cat.names, ARRAY[]::text[]) AS category_names,
             COALESCE(cat.ids, ARRAY[]::uuid[]) AS category_ids,
             COALESCE(xfer.names, ARRAY[]::text[]) AS transfer_names,
@@ -671,7 +672,9 @@ async def fetch_transaction_statement_rows(pool: asyncpg.Pool, *, user_id: UUID,
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN LATERAL (
-            SELECT SUM(al.original_amount) AS total FROM allocations al WHERE al.transaction_id = t.id
+            SELECT SUM(al.original_amount) AS total,
+                   bool_or(al.category_id IS NULL AND al.transfer_reason_id IS NULL) AS has_no_category
+            FROM allocations al WHERE al.transaction_id = t.id
         ) alloc ON true
         LEFT JOIN LATERAL (
             SELECT
@@ -854,6 +857,10 @@ def build_transaction_statement(
                 "debit": row["txn_amount"] if row["direction"] == "out" else None,
                 "status": row["status"],
                 "reconciled_category": row["reconciled_category"],
+                "category_names": row["category_names"],
+                "transfer_names": row["transfer_names"],
+                "has_no_category": row.get("has_no_category", False),
+                "partly_allocated": 0 < row["allocated_total"] < row["txn_amount"],
             }
             for row in paged
         ],

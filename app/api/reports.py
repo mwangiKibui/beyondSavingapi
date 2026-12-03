@@ -8,7 +8,7 @@ from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
@@ -156,6 +156,10 @@ class TransactionStatementRow(BaseModel):
     debit: Decimal | None
     status: str
     reconciled_category: str | None
+    category_names: list[str] = Field(default_factory=list)
+    transfer_names: list[str] = Field(default_factory=list)
+    has_no_category: bool = False
+    partly_allocated: bool = False
 
 
 class TransactionStatementResponse(BaseModel):
