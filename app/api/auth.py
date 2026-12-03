@@ -1,13 +1,17 @@
 import logging
 import secrets
+import smtplib
 from datetime import datetime, timedelta, timezone
+from typing import Annotated
+from unicodedata import category
 from uuid import UUID
 
 import asyncpg
 import bcrypt
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, EmailStr, Field
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import AfterValidator, BaseModel, EmailStr, Field
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import get_settings
 from app.core.db import get_pool
@@ -15,21 +19,35 @@ from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.repositories.password_reset_tokens import (
     consume_password_reset_token,
     create_password_reset_token,
+    is_password_reset_token_active,
 )
 from app.repositories.users import EmailAlreadyExists, create_user, get_user_by_email
+
+from app.services.email import send_password_reset_email
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
+def validate_new_password(password: str) -> str:
+    if len(password.encode("utf-8")) > 72:
+        raise ValueError("Password is too long")
+    for character_type, label in (("Lu", "an uppercase letter"), ("Ll", "a lowercase letter"), ("Nd", "a number")):
+        if not any(category(character) == character_type for character in password):
+            raise ValueError(f"Password must have {label}")
+    return password
+
+
+NewPassword = Annotated[str, Field(min_length=8, max_length=72), AfterValidator(validate_new_password)]
+INVALID_RESET_LINK = "Invalid or expired reset link"
+
+
 class SignUpRequest(BaseModel):
     first_name: str = Field(min_length=1)
     last_name: str = Field(min_length=1)
     email: EmailStr
-    # bcrypt silently truncates beyond 72 bytes, so reject anything longer
-    # up front rather than let it silently misbehave.
-    password: str = Field(min_length=8, max_length=72)
+    password: NewPassword
 
 
 class UserResponse(BaseModel):
@@ -142,25 +160,35 @@ async def request_password_reset(
         await create_password_reset_token(
             pool, user_id=user["id"], token=token, expires_at=expires_at
         )
-        # No email-sending infra exists yet - log it as a dev-mode stand-in.
-        # The row itself (app.repositories.password_reset_tokens) is also
-        # queryable directly for manual testing in the meantime.
-        reset_link = f"{settings.frontend_url}/reset-password?token={token}"
-        logger.info(
-            "Password reset requested for user %s: %s (expires %s)",
-            user["id"],
-            reset_link,
-            expires_at.isoformat(),
-        )
+        reset_link = f"{settings.frontend_url.rstrip('/')}/reset-password?token={token}"
+        try:
+            await run_in_threadpool(send_password_reset_email, settings, user["email"], reset_link)
+        except (OSError, smtplib.SMTPException, RuntimeError) as exc:
+            # Keep the public response identical and avoid logging credentials or reset links.
+            logger.error("Password reset email delivery failed: %s", type(exc).__name__)
 
     return PasswordResetResponse(message=RESET_MESSAGE)
 
 
-class PasswordResetConfirmRequest(BaseModel):
+class PasswordResetTokenRequest(BaseModel):
     token: str = Field(min_length=1)
-    # Same length bounds as sign-up - required, and capped at bcrypt's
-    # 72-byte limit.
-    new_password: str = Field(min_length=8, max_length=72)
+
+
+@router.post("/password-reset/validate", status_code=status.HTTP_204_NO_CONTENT)
+async def validate_password_reset(
+    payload: PasswordResetTokenRequest, pool: asyncpg.Pool | None = Depends(get_pool)
+) -> Response:
+    if pool is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=GENERIC_ERROR_MESSAGE)
+
+    if not await is_password_reset_token_active(pool, token=payload.token):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=INVALID_RESET_LINK)
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": "no-store"})
+
+
+class PasswordResetConfirmRequest(PasswordResetTokenRequest):
+    new_password: NewPassword
 
 
 @router.post("/password-reset/confirm", response_model=PasswordResetResponse)
@@ -179,7 +207,7 @@ async def confirm_password_reset(
     )
     if not valid:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired reset link"
+            status_code=status.HTTP_400_BAD_REQUEST, detail=INVALID_RESET_LINK
         )
 
     return PasswordResetResponse(message="Your password has been reset. You can now log in.")

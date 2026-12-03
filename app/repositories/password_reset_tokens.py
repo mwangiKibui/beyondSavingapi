@@ -26,6 +26,18 @@ async def create_password_reset_token(
             )
 
 
+async def is_password_reset_token_active(pool: asyncpg.Pool, *, token: str) -> bool:
+    return await pool.fetchval(
+        """
+        SELECT EXISTS (
+            SELECT 1 FROM password_reset_tokens
+            WHERE token = $1 AND used_at IS NULL AND expires_at > now()
+        )
+        """,
+        token,
+    )
+
+
 async def consume_password_reset_token(
     pool: asyncpg.Pool, *, token: str, new_password_hash: str
 ) -> bool:

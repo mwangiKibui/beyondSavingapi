@@ -33,8 +33,14 @@ class Settings(BaseSettings):
     # mid-session since the admin's own session is untouched.
     jwt_impersonation_expires_minutes: int = 30
     # Public URL of beyondSavingUI, used to construct links (e.g. the
-    # password reset link logged/emailed to a user).
+    # password reset link emailed to a user).
     frontend_url: str = "http://localhost:3000"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_starttls: bool = True
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = "no-reply@example.com"
     # Comma-separated list of origins allowed to call this API from a browser.
     cors_origins: str = "http://localhost:3000"
     # ab-314: DigitalOcean Serverless Inference for the AI layout proposer.

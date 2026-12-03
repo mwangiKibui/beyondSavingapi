@@ -31,7 +31,7 @@ def test_signup_rejects_invalid_email(client):
             "first_name": "Demo",
             "last_name": "User",
             "email": "not-an-email",
-            "password": "password123",
+            "password": "Testword1",
         },
     )
     assert response.status_code == 422
@@ -40,7 +40,7 @@ def test_signup_rejects_invalid_email(client):
 def test_signup_rejects_missing_first_name(client):
     response = client.post(
         "/auth/signup",
-        json={"first_name": "", "last_name": "User", "email": "demo@example.com", "password": "password123"},
+        json={"first_name": "", "last_name": "User", "email": "demo@example.com", "password": "Testword1"},
     )
     assert response.status_code == 422
 
@@ -48,7 +48,7 @@ def test_signup_rejects_missing_first_name(client):
 def test_signup_rejects_missing_last_name(client):
     response = client.post(
         "/auth/signup",
-        json={"first_name": "Demo", "last_name": "", "email": "demo@example.com", "password": "password123"},
+        json={"first_name": "Demo", "last_name": "", "email": "demo@example.com", "password": "Testword1"},
     )
     assert response.status_code == 422
 
@@ -89,7 +89,7 @@ def test_signup_returns_503_when_db_unreachable(client):
             "first_name": "Demo",
             "last_name": "User",
             "email": "demo@example.com",
-            "password": "password123",
+            "password": "Testword1",
         },
     )
     assert response.status_code == 503
@@ -114,7 +114,7 @@ def test_signup_success(client, monkeypatch, fake_pool):
             "first_name": "Demo",
             "last_name": "User",
             "email": "demo@example.com",
-            "password": "password123",
+            "password": "Testword1",
         },
     )
 
@@ -126,8 +126,8 @@ def test_signup_success(client, monkeypatch, fake_pool):
 
     # Password must be hashed before reaching the repository, never passed as plaintext.
     _, kwargs = mock_create_user.call_args
-    assert kwargs["password_hash"] != "password123"
-    assert bcrypt.checkpw(b"password123", kwargs["password_hash"].encode())
+    assert kwargs["password_hash"] != "Testword1"
+    assert bcrypt.checkpw(b"Testword1", kwargs["password_hash"].encode())
 
 
 def test_signup_duplicate_email_returns_409(client, monkeypatch, fake_pool):
@@ -140,7 +140,7 @@ def test_signup_duplicate_email_returns_409(client, monkeypatch, fake_pool):
             "first_name": "Demo",
             "last_name": "User",
             "email": "demo@example.com",
-            "password": "password123",
+            "password": "Testword1",
         },
     )
 
