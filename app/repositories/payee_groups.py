@@ -9,6 +9,7 @@ from uuid import UUID
 
 import asyncpg
 
+from app.repositories.transactions import lock_allocation_rows
 from app.repositories.description_keywords import restore_keyword_choices
 
 # Rows a user still has to categorise: statement rows with nothing
@@ -53,7 +54,7 @@ async def get_categorised_here_rows(pool: asyncpg.Pool | asyncpg.Connection, *, 
                t.account_id, a.provider, a.nickname AS account_nickname, si.file_name,
                si.created_at AS import_created_at, t.handled_as, t.handled_reason,
                t.sub_ledger_id, sl.name AS sub_ledger_name, sl.role AS sub_ledger_role,
-               al.category_id, al.transfer_reason_id, tr.name AS transfer_reason_name,
+               al.category_id, al.loan_id, al.loan_role, al.transfer_reason_id, tr.name AS transfer_reason_name,
                al.source_account_id, sa.nickname AS source_account_name, al.source_description, al.note,
                al.apply_id, ca.created_at AS applied_at
         FROM category_applies ca
@@ -80,20 +81,23 @@ async def lock_rows_for_apply(
 ) -> list[dict]:
     """The user's rows among transaction_ids, locked until the apply
     commits, with what's already allocated to them."""
+    await lock_allocation_rows(conn, user_id=user_id, transaction_ids=transaction_ids)
     rows = await conn.fetch(
         """
         SELECT t.id, t.txn_date, t.amount, t.currency, t.direction, t.description, t.import_id,
                t.account_id, a.provider, (t.transfer_group_id IS NOT NULL) AS is_transfer, t.handled_as,
-               sl.role AS sub_ledger_role,
+               sl.role AS sub_ledger_role, a.account_type,
                COALESCE((SELECT SUM(al.original_amount) FROM allocations al WHERE al.transaction_id = t.id), 0)
                    AS allocated,
+               (SELECT CASE WHEN COUNT(*) = COUNT(al.loan_id) AND COUNT(DISTINCT al.loan_id) = 1
+                            THEN MIN(al.loan_id::text)::uuid END FROM allocations al WHERE al.transaction_id=t.id)
+                   AS existing_loan_id,
                NULL::uuid AS category_id
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
         WHERE t.id = ANY($1::uuid[]) AND a.user_id = $2
         ORDER BY t.id
-        FOR UPDATE OF t
         """,
         transaction_ids,
         user_id,
@@ -164,6 +168,7 @@ async def insert_applied_allocations(
     source_account_id: UUID | None = None,
     source_description: str | None = None,
     note: str | None = None,
+    loan_id: UUID | None = None, loan_role: str | None = None,
 ) -> None:
     """One allocation per row for its whole remaining amount, tagged with
     the apply so undo removes exactly these. A transfer (ab-285) carries
@@ -173,8 +178,8 @@ async def insert_applied_allocations(
         """
         INSERT INTO allocations
             (transaction_id, category_id, transfer_reason_id, source_account_id, source_description,
-             original_amount, original_currency, amount, currency, apply_id, note)
-        SELECT transaction_id, $2, $6, $7, $8, amount, currency, amount, currency, $1, $9
+             original_amount, original_currency, amount, currency, apply_id, note, loan_id, loan_role)
+        SELECT transaction_id, $2, $6, $7, $8, amount, currency, amount, currency, $1, $9, $10, $11
         FROM UNNEST($3::uuid[], $4::numeric[], $5::text[]) AS t(transaction_id, amount, currency)
         """,
         apply_id,
@@ -185,7 +190,7 @@ async def insert_applied_allocations(
         transfer_reason_id,
         source_account_id,
         source_description,
-        note,
+        note, loan_id, loan_role,
     )
 
 

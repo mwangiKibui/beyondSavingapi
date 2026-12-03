@@ -18,6 +18,8 @@ class GroupStatement(BaseModel):
 
 
 class GroupRow(BaseModel):
+    loan_id: UUID | None = None
+    loan_role: str | None = None
     transaction_id: UUID
     txn_date: date
     amount: float
@@ -77,6 +79,8 @@ class GroupSuggestion(BaseModel):
 
 
 class PayeeGroup(BaseModel):
+    loan_id: UUID | None = None
+    loan_role: str | None = None
     # Opaque; names, numbers and references never appear in it.
     group_key: str
     # Person rows show the statement text - only ever to the importer (ab-269).

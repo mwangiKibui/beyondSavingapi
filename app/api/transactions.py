@@ -1,4 +1,5 @@
 import logging
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
@@ -35,6 +36,7 @@ from app.repositories.transactions import (
     insert_bulk_allocations,
     insert_manual_transactions,
     list_transactions,
+    lock_allocation_rows,
     update_allocation,
 )
 from app.repositories.transfer_reasons import get_transfer_reasons_by_ids
@@ -44,6 +46,10 @@ from app.services.transaction_delete import delete_manual_transaction, restore_m
 from app.services.rule_updates import remember_preferred
 from app.services.closed_periods import CLOSED_PERIOD, closed_ids
 from app.repositories import closed_periods as closed_periods_repo
+from app.repositories.category_suggestions import get_user_categories
+from app.services.loan_allocations import (
+    LoanLink, LoanRole, default_repayment_category, owned_loans, validate_category, validate_link,
+)
 from app.services.allocations import (
     CATEGORY_TYPE_FOR_DIRECTION,
     AllocationRejected,
@@ -110,6 +116,7 @@ async def list_transactions_endpoint(
     page_size: int = Query(default=10),
     sort_by: SortBy = "txn_date",
     sort_dir: SortDir = "desc",
+    repayment_for_loan_id: UUID | None = Query(default=None),
 ) -> dict:
     # Literal[5, 10, 20, 30] doesn't reliably coerce a query string ("20")
     # against int literals in Pydantic v2, so this is validated manually
@@ -138,6 +145,13 @@ async def list_transactions_endpoint(
             if owned_import is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Import not found")
 
+        repayment_filter = {}
+        if repayment_for_loan_id:
+            loans = await owned_loans(pool, user_id, {repayment_for_loan_id})
+            loan = loans[repayment_for_loan_id]
+            if loan["kind"] != "loan" or loan["status"] != "active":
+                raise HTTPException(422, "Choose an active loan.")
+            repayment_filter["repayment_currency"] = loan["currency"]
         items, total = await list_transactions(
             pool,
             user_id=user_id,
@@ -151,8 +165,10 @@ async def list_transactions_endpoint(
             page=page,
             page_size=page_size,
             sort_by=sort_by,
-            sort_dir=sort_dir,
+            sort_dir=sort_dir, **repayment_filter,
         )
+    except AllocationRejected as exc:
+        raise HTTPException(exc.status_code, exc.detail) from None
     except HTTPException:
         raise
     except Exception:
@@ -166,6 +182,9 @@ async def list_transactions_endpoint(
 
 
 class AllocationItem(BaseModel):
+    loan_id: UUID | None = None
+    loan_role: LoanRole | None = None
+    excluded_from_income_and_spending: bool = False
     id: UUID
     category_id: UUID | None = None
     category_name: str | None = None
@@ -234,7 +253,7 @@ async def get_transaction_endpoint(
     return {**transaction, "allocations": allocations}
 
 
-class AllocationCreateItem(BaseModel):
+class AllocationCreateItem(LoanLink):
     category_id: UUID | None = None
     # Transfer-shaped split (ab-134) - exactly one of category_id or
     # transfer_reason_id may be set (both null is the existing reconciled-
@@ -259,6 +278,41 @@ class CreateAllocationsRequest(BaseModel):
     update_rule: bool = False
 
 
+@dataclass
+class _AllocationEffects:
+    alerts: dict[tuple[UUID, date, str], Decimal] = field(default_factory=dict)
+    remember: dict[UUID, UUID] = field(default_factory=dict)
+
+
+async def _write_allocations(pool, user_id, ids, operation, *args):
+    if pool is None:
+        logger.error("Database pool unavailable")
+        raise HTTPException(503, GENERIC_ERROR_MESSAGE)
+    effects = _AllocationEffects()
+    try:
+        async with pool.acquire() as conn, conn.transaction():
+            await lock_allocation_rows(conn, user_id=user_id, transaction_ids=ids)
+            result = await operation(*args, user_id=user_id, pool=conn, effects=effects)
+    except AllocationRejected as exc:
+        raise HTTPException(exc.status_code, exc.detail) from None
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Could not save allocations for user %s", user_id)
+        raise HTTPException(500, GENERIC_ERROR_MESSAGE) from None
+
+    # Notifications and payee learning remain best effort, after the writes commit.
+    try:
+        for (category, day, currency), amount in effects.alerts.items():
+            await generate_budget_alerts(pool, user_id=user_id, category_id=category, txn_date=day,
+                                         currency=currency, new_amount=amount)
+    except Exception:
+        logger.exception("Unexpected error generating budget alerts for user %s", user_id)
+    if effects.remember:
+        await _remember(pool, user_id=user_id, category_by_transaction=effects.remember)
+    return result
+
+
 @router.post(
     "/{transaction_id}/allocations",
     response_model=TransactionDetailResponse,
@@ -270,12 +324,10 @@ async def create_allocations_endpoint(
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
 ) -> dict:
-    if pool is None:
-        logger.error("Database pool unavailable")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=GENERIC_ERROR_MESSAGE
-        )
+    return await _write_allocations(pool, user_id, [transaction_id], _create_allocations, transaction_id, body)
 
+
+async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
     try:
         transaction = await get_transaction(pool, transaction_id=transaction_id, user_id=user_id)
         if transaction is None:
@@ -319,6 +371,13 @@ async def create_allocations_endpoint(
                     ),
                 )
 
+        linked = [i for i in body.allocations if i.loan_id]
+        loans = await owned_loans(pool, user_id, {i.loan_id for i in linked})
+        if any(i.loan_role == "repayment" and i.category_id is None for i in linked):
+            default_id = default_repayment_category(await get_user_categories(pool, user_id=user_id))
+            for i in linked:
+                if i.loan_role == "repayment" and i.category_id is None:
+                    i.category_id = default_id
         category_ids = {item.category_id for item in body.allocations if item.category_id is not None}
         categories_by_id = {}
         if category_ids:
@@ -327,6 +386,12 @@ async def create_allocations_endpoint(
             missing = category_ids - categories_by_id.keys()
             if missing:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
+
+        for item in linked:
+            validate_link(loans[item.loan_id], item.loan_role, transaction)
+            validate_category(item.loan_role, categories_by_id.get(item.category_id), item.transfer_reason_id, item.refund)
+            if item.source_account_id or item.source_sub_ledger_id or item.source_description:
+                raise AllocationRejected(422, "A loan allocation takes no transfer source.")
 
         transfer_reason_ids = {
             item.transfer_reason_id for item in body.allocations if item.transfer_reason_id is not None
@@ -431,40 +496,14 @@ async def create_allocations_endpoint(
             amounts=[item.amount for item in body.allocations],
             currency=transaction["currency"],
             notes=[item.note for item in body.allocations],
+            **({"loan_ids": [i.loan_id for i in body.allocations],
+                "loan_roles": [i.loan_role for i in body.allocations]} if linked else {}),
         )
 
-        # ab-77: one budget_alert notification per budget whose state
-        # crosses up into near/at/over as a result of this batch. Grouped
-        # by category_id first (every split here shares the one
-        # transaction's txn_date/currency) so a batch with several splits
-        # against the same category only evaluates that budget once.
-        # Never allowed to break the reconciliation response itself.
-        try:
-            category_amounts: dict[UUID, Decimal] = {}
-            for item in body.allocations:
-                # A refund only ever lowers spending - no new alert (ab-286).
-                if item.category_id is None or item.refund:
-                    continue
-                category_amounts[item.category_id] = category_amounts.get(
-                    item.category_id, Decimal(0)
-                ) + Decimal(str(item.amount))
-
-            for category_id, amount in category_amounts.items():
-                await generate_budget_alerts(
-                    pool,
-                    user_id=user_id,
-                    category_id=category_id,
-                    txn_date=transaction["txn_date"],
-                    currency=transaction["currency"],
-                    new_amount=amount,
-                )
-        except Exception:
-            logger.error(
-                "Unexpected error generating budget alerts for transaction %s, user %s",
-                transaction_id,
-                user_id,
-                exc_info=True,
-            )
+        for item in body.allocations:
+            if item.category_id is not None and not item.refund:
+                key = (item.category_id, transaction["txn_date"], transaction["currency"])
+                effects.alerts[key] = effects.alerts.get(key, Decimal(0)) + Decimal(str(item.amount))
 
         # ab-253: never breaks the allocation either.
         split_categories = {item.category_id for item in body.allocations}
@@ -474,10 +513,12 @@ async def create_allocations_endpoint(
             and None not in split_categories
             and all(item.transfer_reason_id is None for item in body.allocations)
         ):
-            await _remember(pool, user_id=user_id, category_by_transaction={transaction_id: split_categories.pop()})
+            effects.remember[transaction_id] = split_categories.pop()
 
         transaction = await get_transaction(pool, transaction_id=transaction_id, user_id=user_id)
         allocations = await get_allocations(pool, transaction_id=transaction_id)
+    except AllocationRejected as exc:
+        raise HTTPException(exc.status_code, exc.detail) from None
     except HTTPException:
         raise
     except Exception:
@@ -570,7 +611,7 @@ async def edit_allocation_endpoint(
     }
 
 
-class UpdateAllocationRequest(BaseModel):
+class UpdateAllocationRequest(LoanLink):
     # Partial update - only the fields actually sent change (checked via
     # model_fields_set, so an explicit null category_id/note is a real
     # "clear it", distinct from leaving the field out).
@@ -590,12 +631,10 @@ async def update_allocation_endpoint(
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
 ) -> dict:
-    if pool is None:
-        logger.error("Database pool unavailable")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=GENERIC_ERROR_MESSAGE
-        )
+    return await _write_allocations(pool, user_id, [transaction_id], _update_allocation, transaction_id, allocation_id, body)
 
+
+async def _update_allocation(transaction_id, allocation_id, body, *, user_id, pool, effects):
     try:
         transaction = await get_transaction(pool, transaction_id=transaction_id, user_id=user_id)
         if transaction is None:
@@ -616,6 +655,21 @@ async def update_allocation_endpoint(
         amount = body.amount if "amount" in sent and body.amount is not None else current_amount
         note = body.note if "note" in sent else current["note"]
         is_refund = bool(current.get("is_refund"))
+        change_loan = "loan_id" in sent or "loan_role" in sent
+        loan_id = body.loan_id if change_loan else current.get("loan_id")
+        role = body.loan_role if change_loan else current.get("loan_role")
+        if loan_id and (change_loan or "category_id" in sent):
+            loan = (await owned_loans(pool, user_id, {loan_id}))[loan_id]
+            validate_link(loan, role, transaction, retained=loan_id == current.get("loan_id"))
+            if role == "repayment" and category_id is None:
+                category_id = default_repayment_category(await get_user_categories(pool, user_id=user_id))
+            category = None
+            if category_id:
+                found = await get_categories_by_ids(pool, category_ids=[category_id], user_id=user_id)
+                if not found:
+                    raise AllocationRejected(404, "Category not found")
+                category = found[0]
+            validate_category(role, category, current["transfer_reason_id"], is_refund)
         category_changed = str(category_id) != str(current_category_id)
 
         if amount <= 0:
@@ -677,35 +731,13 @@ async def update_allocation_endpoint(
             category_id=category_id,
             amount=amount,
             note=note,
+            **({"change_loan": True, "loan_id": loan_id, "loan_role": role} if change_loan else {}),
         )
 
-        # ab-77: alert only on what this edit ADDS to a category - the full
-        # amount when the split moved to a new category, the increase when
-        # it stayed. A decrease or a move to no-category raises nothing.
-        # Never allowed to break the response itself.
-        try:
-            # A refund only ever lowers spending (ab-286).
-            if category_id is not None and not is_refund:
-                if not category_changed:
-                    added = Decimal(str(amount)) - Decimal(str(current_amount))
-                else:
-                    added = Decimal(str(amount))
-                if added > 0:
-                    await generate_budget_alerts(
-                        pool,
-                        user_id=user_id,
-                        category_id=category_id,
-                        txn_date=transaction["txn_date"],
-                        currency=transaction["currency"],
-                        new_amount=added,
-                    )
-        except Exception:
-            logger.error(
-                "Unexpected error generating budget alerts for allocation %s, user %s",
-                allocation_id,
-                user_id,
-                exc_info=True,
-            )
+        if category_id is not None and not is_refund:
+            added = Decimal(str(amount)) - (Decimal(0) if category_changed else Decimal(str(current_amount)))
+            if added > 0:
+                effects.alerts[category_id, transaction["txn_date"], transaction["currency"]] = added
 
         # Every category choice is remembered for the payee, latest wins
         # (2026-11-19): only when the category changed, the transaction
@@ -722,10 +754,12 @@ async def update_allocation_endpoint(
                 a["transfer_reason_id"] is None and str(a["category_id"]) == str(category_id) for a in others
             )
         ):
-            await _remember(pool, user_id=user_id, category_by_transaction={transaction_id: category_id})
+            effects.remember[transaction_id] = category_id
 
         transaction = await get_transaction(pool, transaction_id=transaction_id, user_id=user_id)
         allocations = await get_allocations(pool, transaction_id=transaction_id)
+    except AllocationRejected as exc:
+        raise HTTPException(exc.status_code, exc.detail) from None
     except HTTPException:
         raise
     except Exception:
@@ -831,12 +865,12 @@ async def clear_allocations_endpoint(
     return {**transaction, "allocations": allocations}
 
 
-class BulkAllocationMapping(BaseModel):
+class BulkAllocationMapping(LoanLink):
     transaction_id: UUID
     category_id: UUID | None = None
 
 
-class BulkAllocateRequest(BaseModel):
+class BulkAllocateRequest(LoanLink):
     # Exactly one shape: uniform (transaction_ids [+ category_id]) or
     # per-transaction mapping (allocations) - validated in the handler
     # below, not here, matching this file's existing convention of
@@ -860,12 +894,11 @@ async def bulk_allocate_endpoint(
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
 ) -> dict:
-    if pool is None:
-        logger.error("Database pool unavailable")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=GENERIC_ERROR_MESSAGE
-        )
+    ids = body.transaction_ids or [item.transaction_id for item in body.allocations or []]
+    return await _write_allocations(pool, user_id, ids, _bulk_allocate, body)
 
+
+async def _bulk_allocate(body, *, user_id, pool, effects):
     uniform_shape = body.transaction_ids is not None
     mapping_shape = body.allocations is not None
     if uniform_shape == mapping_shape:
@@ -878,6 +911,10 @@ async def bulk_allocate_endpoint(
     if mapping_shape and not body.allocations:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="allocations can't be empty")
 
+    if mapping_shape and body.loan_id:
+        raise HTTPException(422, "Set loan links on each row when using per-transaction allocations.")
+    if mapping_shape and len({i.transaction_id for i in body.allocations}) != len(body.allocations):
+        raise HTTPException(422, "A transaction appears more than once.")
     # Resolve each transaction's category_id up front, independent of shape.
     category_by_transaction: dict[UUID, UUID | None] = (
         {transaction_id: body.category_id for transaction_id in body.transaction_ids}
@@ -895,11 +932,23 @@ async def bulk_allocate_endpoint(
         # ab-169: all or nothing - one row in a closed period refuses the lot.
         await _refuse_if_closed(pool, list(category_by_transaction))
 
+        links = ({tid: body for tid in body.transaction_ids if body.loan_id} if uniform_shape else
+                 {i.transaction_id: i for i in body.allocations if i.loan_id})
+        loans = await owned_loans(pool, user_id, {i.loan_id for i in links.values()})
+        if any(i.loan_role == "repayment" and i.category_id is None for i in links.values()):
+            default_id = default_repayment_category(await get_user_categories(pool, user_id=user_id))
+            for tid, link in links.items():
+                if link.loan_role == "repayment" and link.category_id is None:
+                    category_by_transaction[tid] = default_id
         category_ids = {cid for cid in category_by_transaction.values() if cid is not None}
         categories_by_id = {}
         if category_ids:
             found = await get_categories_by_ids(pool, category_ids=list(category_ids), user_id=user_id)
             categories_by_id = {category["id"]: category for category in found}
+
+        for tid, link in links.items():
+            validate_link(loans[link.loan_id], link.loan_role, transactions_by_id[tid])
+            validate_category(link.loan_role, categories_by_id.get(category_by_transaction[tid]))
 
         # Checks (ab-60 type vs direction) and amounts (ab-59 remaining
         # balance only) are shared with the statement confirm step (ab-253).
@@ -917,24 +966,13 @@ async def bulk_allocate_endpoint(
                 category_ids=plan.category_ids,
                 amounts=plan.amounts,
                 currencies=plan.currencies,
+                **({"loan_ids": [links[t].loan_id if t in links else None for t in plan.transaction_ids],
+                    "loan_roles": [links[t].loan_role if t in links else None for t in plan.transaction_ids]} if links else {}),
             )
 
-            try:
-                for (category_id, txn_date, currency), amount in alert_groups(plan, transactions_by_id).items():
-                    await generate_budget_alerts(
-                        pool,
-                        user_id=user_id,
-                        category_id=category_id,
-                        txn_date=txn_date,
-                        currency=currency,
-                        new_amount=amount,
-                    )
-            except Exception:
-                logger.error(
-                    "Unexpected error generating budget alerts for bulk allocation, user %s",
-                    user_id,
-                    exc_info=True,
-                )
+            effects.alerts.update(alert_groups(plan, transactions_by_id))
+    except AllocationRejected as exc:
+        raise HTTPException(exc.status_code, exc.detail) from None
     except HTTPException:
         raise
     except Exception:
@@ -945,13 +983,7 @@ async def bulk_allocate_endpoint(
         ) from None
 
     if body.update_rule:
-        await _remember(
-            pool,
-            user_id=user_id,
-            category_by_transaction={
-                tid: cid for tid, cid in zip(plan.transaction_ids, plan.category_ids) if cid is not None
-            },
-        )
+        effects.remember.update((tid, cid) for tid, cid in zip(plan.transaction_ids, plan.category_ids) if cid is not None)
 
     return {"updated": plan.updated, "skipped": plan.skipped}
 
@@ -1091,7 +1123,7 @@ class UndoHandlingResponse(BaseModel):
     returned_to_review: list[UUID]
 
 
-class HandledCategoryRequest(BaseModel):
+class HandledCategoryRequest(LoanLink):
     category_id: UUID
 
 
@@ -1150,7 +1182,9 @@ async def change_handled_category_endpoint(
     return await _run_handling_correction(
         pool,
         lambda conn: change_handled_category(
-            conn, transaction_id=transaction_id, user_id=user_id, category_id=body.category_id
+            conn, transaction_id=transaction_id, user_id=user_id, category_id=body.category_id,
+            **({"loan_id": body.loan_id, "loan_role": body.loan_role, "change_loan": True}
+               if {"loan_id","loan_role"} & body.model_fields_set else {}),
         ),
         transaction_id=transaction_id,
         user_id=user_id,

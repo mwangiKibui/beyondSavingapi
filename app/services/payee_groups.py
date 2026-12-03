@@ -78,6 +78,9 @@ def row_type(row: dict, *, category_types: dict, category_entry_types: dict) -> 
     """What a filed row is, as the review's Allocation column names it:
     expense, income, refund, transfer, saving, borrowed, loan_repayment.
     None while the row is still open."""
+    if row.get("loan_role"):
+        return {"repayment": "loan_repayment", "overdraft_repayment": "loan_repayment",
+                "payout": "borrowed", "charge": "expense"}[row["loan_role"]]
     filed = row.get("handled_as") or row.get("category_id") or row.get("transfer_reason_id") or row.get("apply_id")
     if not filed:
         return None
@@ -213,6 +216,8 @@ def build_groups(
             "suggestion": group_suggestion([preview.get(r["id"], {}).get("suggestion") for r in members]),
             # ab-345: some open row still waits on an AI answer.
             "ai_missing": any(preview.get(r["id"], {}).get("ai_missing") for r in members),
+            "loan_id": _same([r.get("loan_id") for r in members]),
+            "loan_role": _same([r.get("loan_role") for r in members]),
             "category_id": category_id,
             "category_name": category_names.get(category_id) if category_id else None,
             "is_refund": bool(category_id) and is_refund(latest),
@@ -244,6 +249,7 @@ def build_groups(
                     "file_name": r.get("file_name"),
                     "imported_at": r.get("import_created_at"),
                     "status": statuses[i] if with_status else None,
+                    "loan_id": r.get("loan_id"), "loan_role": r.get("loan_role"),
                     "category_id": r.get("category_id"),
                     "category_name": category_names.get(r.get("category_id")) if r.get("category_id") else None,
                     "transfer_reason_id": r.get("transfer_reason_id"),

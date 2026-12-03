@@ -73,8 +73,8 @@ def client():
 
 
 @pytest.fixture
-def fake_pool():
-    app.dependency_overrides[get_pool] = lambda: object()
+def fake_pool(allocation_pool):
+    app.dependency_overrides[get_pool] = lambda: allocation_pool
     yield
     app.dependency_overrides.pop(get_pool, None)
 

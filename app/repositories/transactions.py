@@ -4,7 +4,7 @@ from uuid import UUID
 import asyncpg
 
 from app.parsers.base import ParsedTransaction
-from app.repositories.closed_periods import closed_import_sql
+from app.repositories.closed_periods import closed_import_sql, in_open_period_sql
 
 # Whitelisted (not user-supplied directly - FastAPI/Pydantic Literal already
 # constrains sort_by/sort_dir before this is reached, but keeping the SQL
@@ -14,6 +14,15 @@ _SORT_COLUMNS = {
     "txn_date": "txn_date",
     "amount": "amount",
 }
+
+
+async def lock_allocation_rows(conn, *, user_id: UUID, transaction_ids: list[UUID]) -> None:
+    """Lock in stable order before the next query reads mutable allocation totals."""
+    await conn.execute(
+        """SELECT t.id FROM transactions t JOIN accounts a ON a.id = t.account_id
+           WHERE a.user_id = $1 AND t.id = ANY($2::uuid[]) ORDER BY t.id FOR UPDATE OF t""",
+        user_id, transaction_ids,
+    )
 
 
 async def insert_transactions(
@@ -122,7 +131,7 @@ async def get_transaction(pool: asyncpg.Pool, *, transaction_id: UUID, user_id: 
         SELECT
             t.id, t.account_id, t.txn_date, t.amount, t.currency, t.direction,
             t.counterparty, t.description, t.balance_after, t.import_id,
-            t.sub_ledger_id, sl.name AS sub_ledger_name,
+            t.sub_ledger_id, sl.name AS sub_ledger_name, sl.role AS sub_ledger_role, a.account_type,
             CASE
                 WHEN COALESCE(alloc.total, 0) >= t.amount THEN 'reconciled'
                 WHEN COALESCE(alloc.total, 0) > 0 THEN 'partial'
@@ -168,7 +177,9 @@ async def get_allocations(pool: asyncpg.Pool, *, transaction_id: UUID) -> list[d
     """
     rows = await pool.fetch(
         """
-        SELECT al.id, al.category_id, c.name AS category_name,
+        SELECT al.id, al.loan_id, al.loan_role,
+               COALESCE(al.loan_role IN ('payout','overdraft_repayment'), false) AS excluded_from_income_and_spending,
+               al.category_id, c.name AS category_name,
                -- ab-286: money in under an expense category is a refund.
                COALESCE(t.direction = 'in' AND c.type = 'expense', false) AS is_refund,
                al.transfer_reason_id, tr.name AS transfer_reason_name,
@@ -203,6 +214,8 @@ async def insert_allocations(
     amounts: list[float],
     currency: str,
     notes: list[str | None],
+    loan_ids: list[UUID | None] | None = None,
+    loan_roles: list[str | None] | None = None,
 ) -> None:
     """Creates one or more allocation splits for a transaction (ab-57) -
     each a full row (category_id nullable per ab-124 for a "reconciled, no
@@ -225,13 +238,14 @@ async def insert_allocations(
         INSERT INTO allocations (
             transaction_id, category_id, transfer_reason_id, source_account_id,
             source_sub_ledger_id, source_description, original_amount, original_currency,
-            amount, currency, note
+            amount, currency, note, loan_id, loan_role
         )
         SELECT $1, category_id, transfer_reason_id, source_account_id, source_sub_ledger_id,
-               source_description, amount, $8, amount, $8, note
-        FROM UNNEST($2::uuid[], $3::uuid[], $4::uuid[], $5::uuid[], $6::text[], $7::numeric[], $9::text[])
+               source_description, amount, $8, amount, $8, note, loan_id, loan_role
+        FROM UNNEST($2::uuid[], $3::uuid[], $4::uuid[], $5::uuid[], $6::text[], $7::numeric[], $9::text[],
+                    $10::uuid[], $11::text[])
             AS t(category_id, transfer_reason_id, source_account_id, source_sub_ledger_id,
-                 source_description, amount, note)
+                 source_description, amount, note, loan_id, loan_role)
         """,
         transaction_id,
         category_ids,
@@ -241,7 +255,7 @@ async def insert_allocations(
         source_descriptions,
         amounts,
         currency,
-        notes,
+        notes, loan_ids, loan_roles,
     )
 
 
@@ -253,6 +267,7 @@ async def update_allocation(
     category_id: UUID | None,
     amount: float,
     note: str | None,
+    change_loan: bool = False, loan_id: UUID | None = None, loan_role: str | None = None,
 ) -> None:
     """Overwrites one split's category, amount, and note (ab-155) with the
     caller's already-merged values - a field the request didn't send is
@@ -267,14 +282,15 @@ async def update_allocation(
     await pool.execute(
         """
         UPDATE allocations
-        SET category_id = $3, original_amount = $4, amount = $4, note = $5, apply_id = NULL
+        SET category_id = $3, original_amount = $4, amount = $4, note = $5, apply_id = NULL,
+            loan_id = CASE WHEN $6 THEN $7 ELSE loan_id END, loan_role = CASE WHEN $6 THEN $8 ELSE loan_role END
         WHERE id = $1 AND transaction_id = $2
         """,
         allocation_id,
         transaction_id,
         category_id,
         amount,
-        note,
+        note, change_loan, loan_id, loan_role,
     )
 
 
@@ -314,10 +330,11 @@ async def get_transactions_with_allocated(
     rows = await pool.fetch(
         """
         SELECT
-            t.id, t.txn_date, t.amount, t.currency, t.direction,
+            t.id, t.txn_date, t.amount, t.currency, t.direction, a.account_type, sl.role AS sub_ledger_role,
             COALESCE(alloc.total, 0) AS allocated
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
         LEFT JOIN LATERAL (
             SELECT SUM(al.original_amount) AS total FROM allocations al WHERE al.transaction_id = t.id
         ) alloc ON true
@@ -336,6 +353,8 @@ async def insert_bulk_allocations(
     category_ids: list[UUID | None],
     amounts: list[float],
     currencies: list[str],
+    loan_ids: list[UUID | None] | None = None,
+    loan_roles: list[str | None] | None = None,
 ) -> None:
     """One allocation per transaction, across many transactions at once
     (ab-58) - unlike insert_allocations (splits within a single
@@ -350,15 +369,15 @@ async def insert_bulk_allocations(
     """
     await pool.execute(
         """
-        INSERT INTO allocations (transaction_id, category_id, original_amount, original_currency, amount, currency)
-        SELECT transaction_id, category_id, amount, currency, amount, currency
-        FROM UNNEST($1::uuid[], $2::uuid[], $3::numeric[], $4::text[])
-            AS t(transaction_id, category_id, amount, currency)
+        INSERT INTO allocations (transaction_id, category_id, original_amount, original_currency, amount, currency, loan_id, loan_role)
+        SELECT transaction_id, category_id, amount, currency, amount, currency, loan_id, loan_role
+        FROM UNNEST($1::uuid[], $2::uuid[], $3::numeric[], $4::text[], $5::uuid[], $6::text[])
+            AS t(transaction_id, category_id, amount, currency, loan_id, loan_role)
         """,
         transaction_ids,
         category_ids,
         amounts,
-        currencies,
+        currencies, loan_ids, loan_roles,
     )
 
 
@@ -377,6 +396,7 @@ async def list_transactions(
     page_size: int,
     sort_by: str,
     sort_dir: str,
+    repayment_currency: str | None = None,
 ) -> tuple[list[dict], int]:
     # balance_after: returned as-is, genuinely NULL for a manual entry
     # (ab-48) since there's no parsed statement to derive it from. No
@@ -398,7 +418,7 @@ async def list_transactions(
     # the status column and the status_filter branch below - see
     # get_transaction's own comment on the reconciled/partial/unreconciled
     # derivation (ab-61) and why no float epsilon is needed here.
-    base_query = """
+    base_query = f"""
         WITH transaction_data AS (
             SELECT
                 t.id, t.account_id, t.txn_date, t.amount, t.currency, t.direction,
@@ -426,6 +446,11 @@ async def list_transactions(
                 WHERE al.transaction_id = t.id
             ) alloc ON true
             WHERE a.user_id = $1
+              AND ($9::text IS NULL OR (
+                t.direction = 'out' AND t.currency = $9 AND t.amount > 0 AND COALESCE(alloc.total, 0) = 0
+                AND t.transfer_group_id IS NULL AND t.handled_as IS NULL AND {in_open_period_sql()}
+                AND a.account_type NOT IN ('loan', 'overdraft') AND sl.role IS DISTINCT FROM 'loan'
+              ))
               AND (
                 ($8::uuid IS NOT NULL AND (
                   t.import_id = $8
@@ -466,7 +491,7 @@ async def list_transactions(
         )
         SELECT * FROM transaction_data
     """
-    params = [user_id, account_id, from_date, to_date, direction, status, search, import_id]
+    params = [user_id, account_id, from_date, to_date, direction, status, search, import_id, repayment_currency]
 
     count_row = await pool.fetchrow(
         f"SELECT COUNT(*) AS total FROM ({base_query}) counted", *params
@@ -477,7 +502,7 @@ async def list_transactions(
     order_direction = "ASC" if sort_dir == "asc" else "DESC"
     paged_query = f"""
         {base_query}
-        ORDER BY {sort_column} {order_direction}
+        ORDER BY {sort_column} {order_direction}, id
         LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}
     """
     rows = await pool.fetch(paged_query, *params, page_size, (page - 1) * page_size)

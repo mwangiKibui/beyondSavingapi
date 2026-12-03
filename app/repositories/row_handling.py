@@ -66,12 +66,14 @@ async def insert_handled_allocations(conn: asyncpg.Connection, *, allocations: l
         """
         INSERT INTO allocations (
             transaction_id, category_id, transfer_reason_id, source_account_id, source_description,
-            original_amount, original_currency, amount, currency
+            original_amount, original_currency, amount, currency, loan_id, loan_role
         )
         SELECT transaction_id, category_id, transfer_reason_id, source_account_id, source_description,
-               amount, currency, amount, currency
-        FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[], $6::numeric[], $7::text[])
-            AS a(transaction_id, category_id, transfer_reason_id, source_account_id, source_description, amount, currency)
+               amount, currency, amount, currency, loan_id, loan_role
+        FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[], $6::numeric[], $7::text[],
+                    $8::uuid[], $9::text[])
+            AS a(transaction_id, category_id, transfer_reason_id, source_account_id, source_description, amount, currency,
+                 loan_id, loan_role)
         """,
         [a["transaction_id"] for a in allocations],
         [a.get("category_id") for a in allocations],
@@ -80,6 +82,8 @@ async def insert_handled_allocations(conn: asyncpg.Connection, *, allocations: l
         [a.get("source_description") for a in allocations],
         [a["amount"] for a in allocations],
         [a["currency"] for a in allocations],
+        [a.get("loan_id") for a in allocations],
+        [a.get("loan_role") for a in allocations],
     )
 
 
@@ -169,8 +173,12 @@ async def get_handled_transaction(conn: asyncpg.Connection, *, transaction_id: U
     when it's a paired transfer. None when it isn't the user's."""
     row = await conn.fetchrow(
         """
-        SELECT t.id, t.account_id, a.provider, t.direction, t.amount, t.currency, t.description,
+        SELECT t.id, t.account_id, a.provider, a.account_type, t.direction, t.amount, t.currency, t.description,
                t.handled_as, t.handled_reason, t.transfer_group_id, sl.role AS sub_ledger_role,
+               (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(al.loan_id::text)::uuid END
+                FROM allocations al WHERE al.transaction_id=t.id) AS loan_id,
+               (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(al.loan_role) END
+                FROM allocations al WHERE al.transaction_id=t.id) AS loan_role,
                (SELECT o.id FROM transactions o
                 WHERE t.transfer_group_id IS NOT NULL AND o.transfer_group_id = t.transfer_group_id AND o.id <> t.id
                 LIMIT 1) AS paired_transaction_id
@@ -206,7 +214,7 @@ async def dismiss_handling(conn: asyncpg.Connection, *, transaction_id: UUID) ->
 
 async def get_category(conn: asyncpg.Connection, *, category_id: UUID, user_id: UUID) -> dict | None:
     row = await conn.fetchrow(
-        "SELECT id, name, type FROM categories WHERE id = $1 AND user_id = $2", category_id, user_id
+        "SELECT id, name, type, entry_type, is_default FROM categories WHERE id = $1 AND user_id = $2", category_id, user_id
     )
     return dict(row) if row else None
 

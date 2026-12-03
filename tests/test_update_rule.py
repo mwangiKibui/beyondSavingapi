@@ -93,8 +93,8 @@ def client():
 
 
 @pytest.fixture
-def setup(monkeypatch):
-    pool = object()
+def setup(monkeypatch, allocation_pool):
+    pool = allocation_pool
     user_id = uuid4()
     app.dependency_overrides[get_pool] = lambda: pool
     app.dependency_overrides[get_current_user_id] = lambda: user_id
