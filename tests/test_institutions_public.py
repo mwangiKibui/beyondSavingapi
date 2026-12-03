@@ -94,3 +94,11 @@ def test_db_error_is_generic_500(client, user, pool, monkeypatch, caplog):
 
 def test_no_pool_is_503(client, user):
     assert client.get("/institutions").status_code == 503
+
+
+def test_loan_directory_includes_digital_lenders_without_changing_account_pickers(client, user, pool, list_active):
+    list_active.return_value = [provider("Branch", "digital_lender"), provider("Equity Bank", "bank")]
+    lenders = client.get("/institutions", params={"purpose": "loan"})
+    assert lenders.status_code == 200
+    assert [item["name"] for item in lenders.json()["items"]] == ["Branch", "Equity Bank"]
+    assert [item["name"] for item in client.get("/institutions").json()["items"]] == ["Equity Bank"]

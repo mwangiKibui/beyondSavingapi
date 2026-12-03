@@ -4,6 +4,7 @@ admins manage (ab-197..199, CSV import). No paging: the lists are short.
 """
 
 import logging
+from typing import Literal
 from uuid import UUID
 
 import asyncpg
@@ -37,6 +38,7 @@ class ProviderListResponse(BaseModel):
 @router.get("", response_model=ProviderListResponse)
 async def list_providers_endpoint(
     account_type: AccountType | None = Query(default=None),
+    purpose: Literal["account", "loan"] = Query(default="account"),
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
 ) -> dict:
@@ -51,6 +53,8 @@ async def list_providers_endpoint(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=GENERIC_ERROR_MESSAGE
         ) from None
-    # account_type=None still means the four account types only.
-    items = [i for i in items if i["type"] in AccountType.__args__]
+    # Account pickers only support cash account types. The loan form can
+    # link any active directory institution, including a digital lender.
+    if purpose == "account":
+        items = [i for i in items if i["type"] in AccountType.__args__]
     return {"items": items}
