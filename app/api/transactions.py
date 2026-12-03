@@ -42,6 +42,8 @@ from app.services.import_handling import HandlingRejected, change_handled_catego
 from app.services.category_applies import ApplyGroup, edit_allocation
 from app.services.transaction_delete import delete_manual_transaction, restore_manual_transaction
 from app.services.rule_updates import remember_preferred
+from app.services.closed_periods import CLOSED_PERIOD, closed_ids
+from app.repositories import closed_periods as closed_periods_repo
 from app.services.allocations import (
     CATEGORY_TYPE_FOR_DIRECTION,
     AllocationRejected,
@@ -185,6 +187,15 @@ class AllocationItem(BaseModel):
 
 class TransactionDetailResponse(TransactionListItem):
     allocations: list[AllocationItem]
+    # ab-169: the closed statement whose period holds this date (null when
+    # open) - the UI offers to reopen it before an edit.
+    closed_import_id: UUID | None = None
+
+
+async def _refuse_if_closed(pool: asyncpg.Pool, transaction_ids: list[UUID]) -> None:
+    """ab-169: 409 when any of these rows is dated in a closed period."""
+    if await closed_ids(pool, transaction_ids):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=CLOSED_PERIOD)
 
 
 @router.get("/{transaction_id}", response_model=TransactionDetailResponse)
@@ -263,6 +274,7 @@ async def create_allocations_endpoint(
         transaction = await get_transaction(pool, transaction_id=transaction_id, user_id=user_id)
         if transaction is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
+        await _refuse_if_closed(pool, [transaction_id])
 
         for index, item in enumerate(body.allocations, start=1):
             if item.amount <= 0:
@@ -650,7 +662,7 @@ async def update_allocation_endpoint(
                 detail=f"Amount can't exceed the remaining {remaining:.2f} {transaction['currency']}",
             )
 
-        # Closed reconciliation periods (ab-166/ab-169) will add a 409 here.
+        await _refuse_if_closed(pool, [transaction_id])
 
         await update_allocation(
             pool,
@@ -747,7 +759,7 @@ async def delete_allocation_endpoint(
         if transaction is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
 
-        # Closed reconciliation periods (ab-166/ab-169) will add a 409 here.
+        await _refuse_if_closed(pool, [transaction_id])
 
         deleted = await delete_allocation(pool, allocation_id=allocation_id, transaction_id=transaction_id)
         if not deleted:
@@ -790,7 +802,7 @@ async def clear_allocations_endpoint(
         if transaction is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
 
-        # Closed reconciliation periods (ab-166/ab-169) will add a 409 here.
+        await _refuse_if_closed(pool, [transaction_id])
 
         await delete_allocations_for_transaction(pool, transaction_id=transaction_id)
 
@@ -874,6 +886,8 @@ async def bulk_allocate_endpoint(
         transactions_by_id = {transaction["id"]: transaction for transaction in transactions}
         if category_by_transaction.keys() - transactions_by_id.keys():
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
+        # ab-169: all or nothing - one row in a closed period refuses the lot.
+        await _refuse_if_closed(pool, list(category_by_transaction))
 
         category_ids = {cid for cid in category_by_transaction.values() if cid is not None}
         categories_by_id = {}
@@ -1020,6 +1034,12 @@ async def create_transactions_endpoint(
                     detail=f"{row_label}: Amount must be greater than zero",
                 )
 
+        # ab-169: a manual row can't be added into a closed period.
+        for account_id in accounts_by_id:
+            dates = [item.txn_date for item in body.transactions if item.account_id == account_id]
+            if await closed_periods_repo.closed_dates(pool, account_id=account_id, dates=dates):
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=CLOSED_PERIOD)
+
         created = await insert_manual_transactions(
             pool,
             account_ids=[item.account_id for item in body.transactions],
@@ -1083,7 +1103,7 @@ async def _run_handling_correction(pool: asyncpg.Pool | None, action, *, transac
         async with pool.acquire() as conn:
             async with conn.transaction():
                 return await action(conn)
-    except HandlingRejected as exc:
+    except (HandlingRejected, AllocationRejected) as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
     except Exception:
         logger.error(

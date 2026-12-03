@@ -4,6 +4,7 @@ from uuid import UUID
 import asyncpg
 
 from app.parsers.base import ParsedTransaction
+from app.repositories.closed_periods import closed_import_sql
 
 # Whitelisted (not user-supplied directly - FastAPI/Pydantic Literal already
 # constrains sort_by/sort_dir before this is reached, but keeping the SQL
@@ -117,7 +118,7 @@ async def get_transaction(pool: asyncpg.Pool, *, transaction_id: UUID, user_id: 
     dummy/local check on the frontend, which sums IEEE-754 floats).
     """
     row = await pool.fetchrow(
-        """
+        f"""
         SELECT
             t.id, t.account_id, t.txn_date, t.amount, t.currency, t.direction,
             t.counterparty, t.description, t.balance_after, t.import_id,
@@ -126,7 +127,9 @@ async def get_transaction(pool: asyncpg.Pool, *, transaction_id: UUID, user_id: 
                 WHEN COALESCE(alloc.total, 0) >= t.amount THEN 'reconciled'
                 WHEN COALESCE(alloc.total, 0) > 0 THEN 'partial'
                 ELSE 'unreconciled'
-            END AS status
+            END AS status,
+            -- ab-169: the closed statement whose period holds this date.
+            {closed_import_sql("t")} AS closed_import_id
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id

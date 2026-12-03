@@ -156,7 +156,8 @@ async def test_the_uploads_list_says_how_many_rows_are_allocated():
 
     from app.repositories import statement_imports
 
-    source = " ".join(inspect.getsource(statement_imports.list_statement_imports).split())
+    assert "{_ITEM_SELECT}" in inspect.getsource(statement_imports.list_statement_imports)
+    source = " ".join(statement_imports._ITEM_SELECT.split())
     assert "AS allocated_count" in source
     assert "EXISTS (SELECT 1 FROM allocations al WHERE al.transaction_id = t.id)" in source
 
