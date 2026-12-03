@@ -36,6 +36,7 @@ import re
 from dataclasses import dataclass, replace
 
 from app.parsers.base import UNLISTED_CHARGE
+from app.services import fuliza
 
 MPESA = "M-Pesa"
 NCBA = "NCBA Bank"
@@ -298,8 +299,8 @@ _MPESA_BUNDLE = re.compile(r"^(?:RECHARGE FOR CUSTOMER|CUSTOMER BUNDLE PURCHASE)
 _MPESA_PERSON = re.compile(r"^(?:CUSTOMER TRANSFER(?! OF FUNDS CHARGE)|CUSTOMER SEND MONEY|FUNDS RECEIVED FROM|SEND MONEY)\b.*?(?:TO|FROM)? ?(\d{9,12})? ?-? ?(.*)$")
 _MPESA_NO_KEY = re.compile(r"^(?:AGENT |CUSTOMER WITHDRAWAL|WITHDRAW)")
 _MPESA_ROW_KINDS = (
-    (re.compile(r"^OVERDRAFT OF CREDIT PARTY"), "overdraft_draw"),
-    (re.compile(r"^OD LOAN REPAYMENT"), "overdraft_repayment"),
+    (re.compile(fuliza.DRAW), "overdraft_draw"),
+    (re.compile(fuliza.REPAYMENT), "overdraft_repayment"),
     (re.compile(r"^M-?SHWARI LOAN DISBURSE"), "loan_payout"),
     (re.compile(r"^M-?SHWARI LOAN REQUEST"), "loan_request"),
 )

@@ -5,23 +5,18 @@ from uuid import UUID
 
 import asyncpg
 
+from app.repositories.loan_movements import LOAN_MOVEMENTS
 from app.repositories.loans import final_scheduled_payment_date, get_loan_summary
 
 # Linked splits are authoritative for their transaction. A lender's statement
 # is an additional source only on the dedicated debt ledger or exact sub-ledger.
 # A paired transfer or a Mentor recovery document identifies mirrored cash and
 # debt entries. Same-day payments of equal size alone cannot establish a match.
-_ACTIVITY = r"""
+_ACTIVITY = rf"""
     WITH loan AS (
         SELECT * FROM loans WHERE id = $2 AND user_id = $1
     ), linked AS (
-        SELECT t.id AS transaction_id, t.txn_date, t.description, t.direction, t.currency, al.loan_role AS kind,
-               SUM(al.original_amount) AS amount, t.account_id, t.transfer_group_id
-        FROM loan l JOIN allocations al ON al.loan_id = l.id
-        JOIN transactions t ON t.id = al.transaction_id
-        JOIN accounts a ON a.id = t.account_id AND a.user_id = l.user_id
-        WHERE al.original_currency = l.currency AND t.currency = l.currency AND t.txn_date <= CURRENT_DATE
-        GROUP BY t.id, t.txn_date, t.description, t.direction, t.currency, al.loan_role, t.account_id, t.transfer_group_id
+        SELECT movements.* FROM loan l CROSS JOIN LATERAL ({LOAN_MOVEMENTS}) movements
     ), ledger AS (
         SELECT t.id AS transaction_id, t.txn_date, t.description, t.direction, t.currency, t.amount,
                t.account_id, t.transfer_group_id,

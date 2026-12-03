@@ -79,9 +79,11 @@ def test_returned_balance_progress_and_schedule(api, kind, status, balance, perc
     pool.fetch.return_value = [row]
     response = client.get("/loans")
     assert response.status_code == 200
+    overdraft = dict(linked_account_name=None, drawn_month="0.00", repaid_month="0.00", charges_month="0.00",
+                     drawn_year="0.00", repaid_year="0.00", charges_year="0.00") if kind == "overdraft" else {}
     assert response.json()["items"] == [dict(
         id=str(row["id"]), kind=kind, status=status, name=name, lender_name="Family",
-        currency="KES", amount="100.00", balance=balance, percent_paid_off=percent, next_repayment_date=due,
+        **overdraft, currency="KES", amount="100.00", balance=balance, percent_paid_off=percent, next_repayment_date=due,
         total_to_repay=None, tracking_mode="new", opening_balance=None, opening_balance_date=None, next_payment_on=None,
         payments_remaining=None, final_scheduled_payment_date=None, repayment_frequency="weekly", instalment=None,
     )]

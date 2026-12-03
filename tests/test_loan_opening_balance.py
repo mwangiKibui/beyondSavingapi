@@ -202,3 +202,92 @@ async def test_activity_mirrored_loan_recovery_counts_once_and_reports_only_iden
     assert first_page["items"][0]["transaction_id"] == charge
     assert first_page["total"] == 4 and first_page["interest_paid"] == 40
     assert (await read(limit=1, offset=4))["items"] == []
+
+
+async def test_fuliza_overdraft_uses_only_its_own_statement_movements(loan_db):
+    conn = loan_db
+    today = await conn.fetchval("SELECT CURRENT_DATE")
+    previous_month = today.replace(day=1) - timedelta(days=1)
+    previous_year = today.replace(month=1, day=1) - timedelta(days=1)
+    owner = await conn.fetchval(
+        "INSERT INTO users (email, first_name, last_name, password_hash) VALUES ($1, 'A', 'B', 'x') RETURNING id",
+        f"fuliza-{uuid4()}@example.com",
+    )
+
+    async def account(provider, kind):
+        return await conn.fetchval(
+            """INSERT INTO accounts (user_id, account_type, provider, nickname, account_number)
+               VALUES ($1, $2, $3, 'My account', $4) RETURNING id""", owner, kind, provider, str(uuid4()),
+        )
+
+    mobile = await account("M-Pesa", "mobile_money")
+    bank = await account("Equity Bank", "bank")
+
+    async def facility(account_id, lender):
+        return await conn.fetchval(
+            """INSERT INTO loans_all (user_id, kind, lender_other, linked_account_id, amount,
+                                  tracking_mode, opening_balance, opening_balance_date)
+               VALUES ($1, 'overdraft', $2, $3, 5000, 'existing', 100, $4) RETURNING id""",
+            owner, lender, account_id, today - timedelta(days=1),
+        )
+
+    fuliza = await facility(mobile, "Fuliza")
+    bank_od = await facility(bank, "Equity Bank")
+
+    async def row(description, direction, amount, *, day=today, acct=mobile, currency="KES", source="statement"):
+        return await conn.fetchval(
+            """INSERT INTO transactions (account_id, txn_date, source, direction, currency, amount, description)
+               VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id""",
+            acct, day, source, direction, currency, amount, description,
+        )
+
+    async def link(txn, amount, loan, role):
+        await conn.execute(
+            """INSERT INTO allocations (transaction_id, loan_id, loan_role, amount, currency, original_amount, original_currency)
+               VALUES ($1, $2, $3, $4, 'KES', $4, 'KES')""", txn, loan, role, amount,
+        )
+
+    draw = await row("OverDraft of Credit Party", "in", 450)
+    repayment = await row("OD Loan Repayment to 000000", "out", 125)
+    await link(repayment, 125, fuliza, "overdraft_repayment")  # Explicit link wins over detection.
+    charge = await row("Fuliza M-Pesa Maintenance Fee", "out", 6)
+    old_charge = await row("OD Loan Charge", "out", 7, day=previous_month)
+    older_charge = await row("Fuliza Access Fee", "out", 8, day=previous_year)
+    old_draw = await row("OverDraft of Credit Party", "in", 240, day=today - timedelta(days=1))
+    # These values must never be counted against Fuliza.
+    await row("Pay Bill Fuliza M-Pesa to 12345", "out", 600)
+    await row("Customer Transfer of Funds Charge", "out", 13)
+    await row("OD Loan Repayment", "in", 90)
+    await row("OverDraft of Credit Party", "in", 90, acct=bank)
+    await row("OverDraft of Credit Party", "in", 90, currency="USD")
+    await row("OverDraft of Credit Party", "in", 90, source="manual")
+    await row("OverDraft of Credit Party", "in", 90, day=today + timedelta(days=1))
+    overridden = await row("OverDraft of Credit Party", "in", 25)
+    await link(overridden, 25, bank_od, "payout")
+    bank_fee = await row("Facility fee", "out", 23, acct=bank)
+    await link(bank_fee, 23, bank_od, "charge")
+
+    async def summaries():
+        return {i["id"]: i for i in await list_loans(conn, user_id=owner, kind="overdraft", status=None)}
+
+    items = await summaries()
+    item = items[fuliza]
+    assert (item["amount"], item["balance"], item["linked_account_name"]) == (5000, 425, "My account")
+    assert item["charges_month"] == 6
+    assert item["charges_year"] == (13 if previous_month.year == today.year else 6)
+    assert item["repaid_month"] == 125
+    assert item["drawn_month"] == 450 + (240 if today.day > 1 else 0)
+    assert items[bank_od]["balance"] == 125 and items[bank_od]["charges_month"] == 23
+
+    async def read(offset=0, limit=20):
+        return await get_loan_activity(conn, user_id=owner, loan_id=fuliza, limit=limit, offset=offset)
+
+    expected = {draw, repayment, charge, old_charge, older_charge, old_draw}
+    items = await read()
+    assert items["total"] == len(expected)
+    assert {i["transaction_id"] for i in items["items"]} == expected
+    assert (await read(offset=2, limit=2))["items"] == items["items"][2:4]
+    # Two facilities claiming the same statement are ambiguous; only explicit links survive.
+    await facility(mobile, "Fuliza M-Pesa")
+    assert (await read())["total"] == 1
+    assert (await summaries())[fuliza]["balance"] == 0

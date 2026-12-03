@@ -5,6 +5,8 @@ from uuid import UUID
 
 import asyncpg
 
+from app.repositories.loan_movements import LOAN_MOVEMENTS
+
 
 def _month_date(year: int, month: int, day: int) -> date:
     return date(year, month, min(day, monthrange(year, month)[1]))
@@ -66,17 +68,21 @@ def final_scheduled_payment_date(frequency: str | None, anchor: date | None, cou
 # on the same date. Older imports without an opening use their reported balance.
 # A user-entered opening represents the close of its date. Only activity strictly
 # after it can change the balance; a newer debt statement takes over as the anchor.
-_LOAN_BALANCES = """
+_LOAN_BALANCES = f"""
     SELECT l.id, l.kind, l.status, l.name, COALESCE(i.name, l.lender_other) AS lender_name,
            l.currency, l.amount, l.total_to_repay, l.tracking_mode, l.opening_balance, l.opening_balance_date,
            l.next_payment_on, l.payments_remaining, l.instalment, l.repayment_frequency, l.repayment_weekday,
            l.repayment_day_of_month, l.repayment_date, l.ends_on, l.interest_rate,
            COALESCE(l.starts_on, l.created_at::date) AS starts_on, CURRENT_DATE AS today,
+           cash.nickname AS linked_account_name,
+           activity.drawn_month, activity.repaid_month, activity.charges_month,
+           activity.drawn_year, activity.repaid_year, activity.charges_year,
            CASE WHEN l.status = 'paid_off' THEN 0.00
                 ELSE GREATEST(0.00, COALESCE(snapshot.balance, l.opening_balance,
                      CASE WHEN l.kind = 'loan' THEN COALESCE(l.total_to_repay, l.amount) ELSE 0.00 END)
                      + COALESCE(activity.change, 0)) END AS balance
     FROM loans l
+    LEFT JOIN accounts cash ON cash.id = l.linked_account_id AND cash.user_id = l.user_id
     LEFT JOIN institutions i ON i.id = l.institution_id
     LEFT JOIN LATERAL (
         SELECT t.account_id, t.sub_ledger_id, t.txn_date, t.balance_after, si.period_end
@@ -119,16 +125,18 @@ _LOAN_BALANCES = """
         WHERE last_row.txn_date IS NOT NULL
     ) snapshot ON true
     LEFT JOIN LATERAL (
-        SELECT SUM(CASE
-            WHEN al.loan_role IN ('repayment', 'overdraft_repayment') THEN -al.original_amount
-            WHEN l.kind = 'overdraft' AND al.loan_role = 'payout' THEN al.original_amount
-            ELSE 0 END) AS change
-        FROM allocations al
-        JOIN transactions t ON t.id = al.transaction_id
-        JOIN accounts a ON a.id = t.account_id AND a.user_id = l.user_id
-        WHERE al.loan_id = l.id AND al.original_currency = l.currency
-          AND t.txn_date <= CURRENT_DATE
-          AND t.txn_date > COALESCE(snapshot.through_day, l.opening_balance_date, '-infinity'::date)
+        SELECT SUM(CASE WHEN kind IN ('repayment', 'overdraft_repayment') THEN -amount
+                        WHEN l.kind = 'overdraft' AND kind = 'payout' THEN amount ELSE 0 END)
+                   FILTER (WHERE txn_date > COALESCE(snapshot.through_day, l.opening_balance_date, '-infinity'::date)) AS change,
+               COALESCE(SUM(amount) FILTER (WHERE kind = 'payout' AND this_month), 0.00) AS drawn_month,
+               COALESCE(SUM(amount) FILTER (WHERE kind IN ('repayment', 'overdraft_repayment') AND this_month), 0.00) AS repaid_month,
+               COALESCE(SUM(amount) FILTER (WHERE kind = 'charge' AND this_month), 0.00) AS charges_month,
+               COALESCE(SUM(amount) FILTER (WHERE kind = 'payout' AND this_year), 0.00) AS drawn_year,
+               COALESCE(SUM(amount) FILTER (WHERE kind IN ('repayment', 'overdraft_repayment') AND this_year), 0.00) AS repaid_year,
+               COALESCE(SUM(amount) FILTER (WHERE kind = 'charge' AND this_year), 0.00) AS charges_year
+        FROM ({LOAN_MOVEMENTS}) movements
+        CROSS JOIN LATERAL (SELECT txn_date >= date_trunc('month', CURRENT_DATE) AS this_month,
+                                   txn_date >= date_trunc('year', CURRENT_DATE) AS this_year) periods
     ) activity ON true
     WHERE l.user_id = $1
 """

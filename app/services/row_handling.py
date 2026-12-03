@@ -26,6 +26,7 @@ accounts.
 import re
 from dataclasses import dataclass
 
+from app.services import fuliza
 from app.services.merchant_keys import MENTOR, MPESA, NCBA, EQUITY, RowKey, normalize_text
 from app.services.sub_ledger_roles import SAVING_ROLES
 
@@ -114,6 +115,8 @@ def _loan_or_charge(*, provider: str, description: str | None, direction: str, k
         return Handling(kind="loan", reason=_LOAN_REASONS[key.row_kind])
     if key.is_loan_repayment and direction == "out":
         return Handling(kind="loan", reason="Loan repayment", category=LOAN_REPAYMENT_CATEGORY)
+    if provider == MPESA and direction == "out" and re.match(fuliza.CHARGE, normalize_text(description)):
+        return Handling(kind="charge", reason="Fuliza overdraft charge", category="Overdraft charges")
     if key.is_charge and direction == "out":
         text = normalize_text(description)
         reason = "Excise duty on a charge" if "EXCISE" in text else f"{provider} charge"

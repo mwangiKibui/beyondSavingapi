@@ -58,6 +58,7 @@ DEFAULT_CATEGORIES: list[tuple[str, str]] = [
     # Existing users get these via beyondSavingdb migration 000031.
     ("Other", "expense"),
     ("Other", "income"),
+    ("Overdraft charges", "expense"),
 ]
 
 # Defaults that refine "expense" (categories.entry_type, ab-259); every
