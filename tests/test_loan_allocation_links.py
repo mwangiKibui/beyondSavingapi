@@ -90,6 +90,17 @@ async def payment(conn, account, *, direction="out", currency="KES"):
            VALUES($1,5000,$2,$3,CURRENT_DATE,'Bank payment') RETURNING id""", account, direction, currency))
 
 
+async def test_manual_repayment_without_link_uses_default_category(loan_client):
+    client, conn, _, loan, cash, _ = loan_client
+    debit = await payment(conn, cash)
+    result = await client.put(f"/transactions/{debit}/allocation", json={"kind": "loan_repayment"})
+    assert result.status_code == 200, result.text
+    allocation, = result.json()["allocations"]
+    assert allocation["category_name"] == "Loan Repayment" and allocation["loan_id"] is None
+    tracked, = (await client.get("/loans")).json()["items"]
+    assert tracked["id"] == loan and float(tracked["balance"]) == 60000
+
+
 async def test_group_apply_links_once_filters_candidates_and_undo_restores_balance(loan_client):
     client, conn, _, loan, cash, ledger = loan_client
     first = await payment(conn, cash)

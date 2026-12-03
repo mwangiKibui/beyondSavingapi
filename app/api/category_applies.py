@@ -129,7 +129,7 @@ def check_choice(group: AllocationChoiceRequest) -> None:
                   group.transfer_reason_id is not None])
     # ab-288: these kinds need no target (or have a default one).
     # ab-346: "none" is No allocation - seen, filed with nothing.
-    targetless = group.kind in ("saving", "borrowed", "none") or (group.kind == "transfer" and chosen == 0)
+    targetless = group.kind in ("saving", "borrowed", "none") or (group.kind in ("transfer", "loan_repayment") and chosen == 0)
     if group.loan_id is not None:
         expected = {"payout": "borrowed", "charge": "expense",
                     "repayment": "loan_repayment", "overdraft_repayment": "loan_repayment"}
@@ -137,8 +137,6 @@ def check_choice(group: AllocationChoiceRequest) -> None:
             raise HTTPException(422, "The chosen allocation type does not match the loan role.")
         if group.loan_role == "overdraft_repayment" and (chosen or group.remember):
             raise HTTPException(422, "An overdraft repayment takes no spending category.")
-        if group.loan_role in ("repayment", "overdraft_repayment") and chosen == 0:
-            targetless = True
     if group.kind == "refund":
         group.refund = True
     if chosen != 1 and not targetless:

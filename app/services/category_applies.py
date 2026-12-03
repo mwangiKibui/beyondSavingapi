@@ -420,11 +420,11 @@ async def apply_groups(
             name = s["category_name"]
         elif g.new_category_name is not None:
             name = g.new_category_name
-        if g.loan_role == "repayment" and not (name or g.category_id):
-            targets.append(("id", default_repayment_category(categories)))
-            continue
         if g.loan_role == "overdraft_repayment" and not (name or g.category_id):
             targets.append(("overdraft_repayment", None))
+            continue
+        if g.kind == "loan_repayment" and not (name or g.category_id):
+            targets.append(("id", default_repayment_category(categories)))
             continue
         if name is None:
             targets.append(("id", g.category_id))
