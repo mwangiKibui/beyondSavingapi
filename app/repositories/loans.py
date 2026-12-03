@@ -66,11 +66,11 @@ def final_scheduled_payment_date(frequency: str | None, anchor: date | None, cou
 # on the same date. Older imports without an opening use their reported balance.
 # A user-entered opening represents the close of its date. Only activity strictly
 # after it can change the balance; a newer debt statement takes over as the anchor.
-_LIST_LOANS = """
+_LOAN_BALANCES = """
     SELECT l.id, l.kind, l.status, l.name, COALESCE(i.name, l.lender_other) AS lender_name,
            l.currency, l.amount, l.total_to_repay, l.tracking_mode, l.opening_balance, l.opening_balance_date,
            l.next_payment_on, l.payments_remaining, l.instalment, l.repayment_frequency, l.repayment_weekday,
-           l.repayment_day_of_month, l.repayment_date, l.ends_on,
+           l.repayment_day_of_month, l.repayment_date, l.ends_on, l.interest_rate,
            COALESCE(l.starts_on, l.created_at::date) AS starts_on, CURRENT_DATE AS today,
            CASE WHEN l.status = 'paid_off' THEN 0.00
                 ELSE GREATEST(0.00, COALESCE(snapshot.balance, l.opening_balance,
@@ -130,36 +130,46 @@ _LIST_LOANS = """
           AND t.txn_date <= CURRENT_DATE
           AND t.txn_date > COALESCE(snapshot.through_day, l.opening_balance_date, '-infinity'::date)
     ) activity ON true
-    WHERE l.user_id = $1 AND ($2::text IS NULL OR l.kind = $2)
+    WHERE l.user_id = $1
+"""
+
+_LIST_LOANS = _LOAN_BALANCES + """
+      AND ($2::text IS NULL OR l.kind = $2)
       AND ($3::text IS NULL OR l.status = $3)
     ORDER BY lower(l.name), l.id
 """
 
 
+def summarize_loan(row) -> dict:
+    balance = row["balance"]
+    repayment_target = row["total_to_repay"] or row["amount"]
+    progress = None
+    if row["kind"] == "loan" and repayment_target is not None:
+        progress = max(Decimal(0), (repayment_target - balance) * 100 / repayment_target).quantize(Decimal("0.01"))
+    anchor = row["next_payment_on"]
+    frequency = row["repayment_frequency"]
+    final_date = final_scheduled_payment_date(frequency, anchor, row["payments_remaining"])
+    if frequency == "once" and anchor is None:
+        final_date = row["repayment_date"]
+    next_due = None
+    if row["status"] == "active" and balance > 0:
+        ends = row["ends_on"]
+        if final_date and (ends is None or final_date < ends):
+            ends = final_date
+        next_due = next_repayment_date(
+            frequency, starts=anchor or row["starts_on"], today=row["today"], ends=ends,
+            day=anchor.day if anchor else row["repayment_day_of_month"],
+            weekday=anchor.isoweekday() if anchor else row["repayment_weekday"], due=anchor or row["repayment_date"],
+        )
+    return {**row, "percent_paid_off": progress, "next_repayment_date": next_due,
+            "final_scheduled_payment_date": final_date}
+
+
 async def list_loans(pool: asyncpg.Pool, *, user_id: UUID, kind: str | None, status: str | None) -> list[dict]:
     rows = await pool.fetch(_LIST_LOANS, user_id, kind, status)
-    items = []
-    for row in rows:
-        balance = row["balance"]
-        repayment_target = row["total_to_repay"] or row["amount"]
-        progress = None
-        if row["kind"] == "loan" and repayment_target is not None:
-            progress = max(Decimal(0), (repayment_target - balance) * 100 / repayment_target).quantize(Decimal("0.01"))
-        anchor = row["next_payment_on"]
-        frequency = row["repayment_frequency"]
-        final_date = final_scheduled_payment_date(frequency, anchor, row["payments_remaining"])
-        if frequency == "once" and anchor is None:
-            final_date = row["repayment_date"]
-        next_due = None
-        if row["status"] == "active" and balance > 0:
-            ends = row["ends_on"]
-            if final_date and (ends is None or final_date < ends):
-                ends = final_date
-            next_due = next_repayment_date(
-                frequency, starts=anchor or row["starts_on"], today=row["today"], ends=ends,
-                day=anchor.day if anchor else row["repayment_day_of_month"],
-                weekday=anchor.isoweekday() if anchor else row["repayment_weekday"], due=anchor or row["repayment_date"],
-            )
-        items.append({**row, "percent_paid_off": progress, "next_repayment_date": next_due,
-                      "final_scheduled_payment_date": final_date})
-    return items
+    return [summarize_loan(row) for row in rows]
+
+
+async def get_loan_summary(conn: asyncpg.Connection, *, user_id: UUID, loan_id: UUID) -> dict | None:
+    row = await conn.fetchrow(_LOAN_BALANCES + " AND l.id = $2", user_id, loan_id)
+    return summarize_loan(row) if row is not None else None
