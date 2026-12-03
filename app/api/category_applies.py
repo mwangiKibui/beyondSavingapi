@@ -17,6 +17,7 @@ from app.core.security import get_current_user_id
 from app.api.accounts import AccountType, Currency, _validate_account_number, _validate_provider
 from app.repositories.category_suggestions import get_import_for_preview
 from app.repositories.notifications import generate_budget_alerts
+from app.services.loan_allocations import LoanLink
 from app.services.allocations import AllocationRejected, alert_groups
 from app.services.category_applies import (
     ApplyGroup,
@@ -49,7 +50,7 @@ class NewAccountRequest(BaseModel):
         return value.strip() if isinstance(value, str) else value
 
 
-class AllocationChoiceRequest(BaseModel):
+class AllocationChoiceRequest(LoanLink):
     """What the rows are filed as - shared by a review group and by editing
     one transaction (ab-340, PUT /transactions/{id}/allocation)."""
     # Exactly one of these four (checked by check_choice).
@@ -117,6 +118,7 @@ class ApplyGroupRequest(AllocationChoiceRequest):
     # ab-335: edit rows already allocated some other way - their current
     # allocations are replaced (not for rows handled at import).
     replace: bool = False
+    previous_apply_id: UUID | None = None
     # ab-341: "Who is this?" for a person - blank clears it; needs remember.
     label: str | None = Field(default=None, max_length=40)
 
@@ -128,6 +130,15 @@ def check_choice(group: AllocationChoiceRequest) -> None:
     # ab-288: these kinds need no target (or have a default one).
     # ab-346: "none" is No allocation - seen, filed with nothing.
     targetless = group.kind in ("saving", "borrowed", "none") or (group.kind == "transfer" and chosen == 0)
+    if group.loan_id is not None:
+        expected = {"payout": "borrowed", "charge": "expense",
+                    "repayment": "loan_repayment", "overdraft_repayment": "loan_repayment"}
+        if group.kind != expected[group.loan_role] or group.refund or group.transfer_reason_id or group.use_suggestion:
+            raise HTTPException(422, "The chosen allocation type does not match the loan role.")
+        if group.loan_role == "overdraft_repayment" and (chosen or group.remember):
+            raise HTTPException(422, "An overdraft repayment takes no spending category.")
+        if group.loan_role in ("repayment", "overdraft_repayment") and chosen == 0:
+            targetless = True
     if group.kind == "refund":
         group.refund = True
     if chosen != 1 and not targetless:
@@ -157,7 +168,7 @@ class ApplyRequest(BaseModel):
     groups: list[ApplyGroupRequest] = Field(min_length=1, max_length=500)
 
 
-class AppliedGroup(BaseModel):
+class AppliedGroup(LoanLink):
     apply_id: UUID
     group_key: str
     # A category, or for a Funds transfer (ab-285) a transfer reason.

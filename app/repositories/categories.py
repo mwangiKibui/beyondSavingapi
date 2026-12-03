@@ -63,6 +63,7 @@ DEFAULT_CATEGORIES: list[tuple[str, str]] = [
 # Defaults that refine "expense" (categories.entry_type, ab-259); every
 # other default is "general".
 DEFAULT_ENTRY_TYPES: dict[str, str] = {
+    "Loan Repayment": "loan_repayment",
     "SACCO savings": "saving",
     "Investments & money market": "saving",
 }
@@ -81,7 +82,7 @@ async def get_categories_by_ids(pool: asyncpg.Pool, *, category_ids: list[UUID],
     if not category_ids:
         return []
     rows = await pool.fetch(
-        "SELECT id, name, type FROM categories WHERE id = ANY($1::uuid[]) AND user_id = $2",
+        "SELECT id, name, type, entry_type, is_default FROM categories WHERE id = ANY($1::uuid[]) AND user_id = $2",
         category_ids,
         user_id,
     )

@@ -62,6 +62,7 @@ from app.repositories.payee_groups import (
 )
 from app.repositories.transfer_reasons import BETWEEN_MY_ACCOUNTS
 from app.services.sub_ledger_roles import SAVING_ROLES
+from app.services.loan_allocations import default_repayment_category, owned_loans, repayment_category, validate_category, validate_link
 from app.services.allocations import CATEGORY_TYPE_FOR_DIRECTION, AllocationPlan, AllocationRejected
 from app.services.import_handling import pair_hand_filed_transfers, undo_handling, unpair_hand_filed
 from app.services.closed_periods import assert_open, closed_ids
@@ -124,9 +125,14 @@ class ApplyGroup:
     # ab-335: the rows were already allocated some other way (an earlier
     # statement, the Transactions page): their allocations are replaced.
     replace: bool = False
+    previous_apply_id: UUID | None = None
     # ab-341: "Who is this?" for a person payee - None leaves it as is,
     # blank clears it. Saved on the remembered choice, so it needs remember.
     label: str | None = None
+    loan_id: UUID | None = None
+    loan_role: str | None = None
+    # Captured from a locked row before replacing its automatic handling.
+    retained_loan_id: UUID | None = None
     # Internal: the suggestion use_suggestion resolved to for these rows.
     suggestion: dict | None = None
 
@@ -268,6 +274,8 @@ async def categorised_here_groups(
 
 
 def _apply_kind(g: ApplyGroup, target: "_Target", category: dict | None, direction: str) -> str:
+    if g.loan_role in ("repayment", "overdraft_repayment"):
+        return "loan_repayment"
     if target.kind == NO_ALLOCATION:
         return NO_ALLOCATION
     if target.kind == "handling":
@@ -310,6 +318,7 @@ async def apply_groups(
     if set(all_ids) - by_id.keys():
         raise AllocationRejected(404, "Transaction not found")
     await assert_open(conn, all_ids)
+    prior_loans = {r["id"]: r.get("existing_loan_id") for r in rows}
     # ab-335: editing rows already allocated - their allocations go first.
     # Rows handled at import or paired as a transfer leg keep their own
     # ways back ("Not a charge…", Undo).
@@ -330,8 +339,16 @@ async def apply_groups(
         }
         if set(all_ids) - in_scope:
             raise AllocationRejected(422, "One or more rows aren't part of this statement")
+    if any(g.previous_apply_id and not g.replace for g in groups):
+        raise AllocationRejected(422, "Choose a previous decision only when replacing it.")
     if replacing:
-        await delete_allocations(conn, transaction_ids=replacing)
+        for g in groups:
+            if g.previous_apply_id:
+                await reopen_lines(conn, user_id=user_id, apply_id=g.previous_apply_id,
+                                   transaction_ids=g.transaction_ids, secret=secret)
+        other_ids = [tid for g in groups if g.replace and not g.previous_apply_id for tid in g.transaction_ids]
+        if other_ids:
+            await delete_allocations(conn, transaction_ids=other_ids)
         rows = await lock_rows_for_apply(conn, user_id=user_id, transaction_ids=all_ids)
         by_id = {r["id"]: r for r in rows}
     if not all(_is_open(r) for r in rows):
@@ -354,6 +371,14 @@ async def apply_groups(
 
     keys, preview, categories, directory = await load_suggestions(conn, user_id=user_id, rows=rows, keys=raw_keys)
     groups = [_normalise(g, by_id[g.transaction_ids[0]]) for g in groups]
+    loans = await owned_loans(conn, user_id, {g.loan_id for g in groups if g.loan_id})
+    for g in groups:
+        if g.loan_id:
+            for tid in g.transaction_ids:
+                validate_link(loans[g.loan_id], g.loan_role, by_id[tid],
+                              retained=g.loan_id in (prior_loans[tid], g.retained_loan_id))
+                if by_id[tid]["amount"] <= 0:
+                    raise AllocationRejected(422, "Choose a payment greater than zero.")
     groups, group_keys = _split_by_suggestion(groups, group_keys, preview)
     by_cat_id = {c["id"]: c for c in categories}
     by_name = {_name_key(c["name"], c["type"]): c for c in categories}
@@ -395,6 +420,12 @@ async def apply_groups(
             name = s["category_name"]
         elif g.new_category_name is not None:
             name = g.new_category_name
+        if g.loan_role == "repayment" and not (name or g.category_id):
+            targets.append(("id", default_repayment_category(categories)))
+            continue
+        if g.loan_role == "overdraft_repayment" and not (name or g.category_id):
+            targets.append(("overdraft_repayment", None))
+            continue
         if name is None:
             targets.append(("id", g.category_id))
             continue
@@ -416,7 +447,7 @@ async def apply_groups(
     resolved: list[_Target] = []
     for g, (kind, value) in zip(groups, targets):
         direction = by_id[g.transaction_ids[0]]["direction"]
-        if kind in ("handling", NO_ALLOCATION):
+        if kind in ("handling", NO_ALLOCATION, "overdraft_repayment"):
             resolved.append(_Target(kind, None))
             continue
         if kind in ("reason", "reason_name"):
@@ -434,8 +465,10 @@ async def apply_groups(
             raise AllocationRejected(
                 422, "A category's type doesn't match one of the selected transactions' direction"
             )
-        if g.kind == "loan_repayment" and category.get("entry_type") != "loan_repayment":
+        if g.kind == "loan_repayment" and not repayment_category(category):
             raise AllocationRejected(422, "A loan repayment needs a loan-repayment category")
+        if g.loan_id:
+            validate_category(g.loan_role, category)
         resolved.append(_Target("category", category["id"]))
     reasons_by_id = {r["id"]: r for r in reasons.values()}
 
@@ -470,7 +503,7 @@ async def apply_groups(
                 conn, apply_id=apply_id, transaction_ids=[r["id"] for r in allocatable], category_id=category_id,
                 amounts=amounts, currencies=[r["currency"] for r in allocatable], transfer_reason_id=reason_id,
                 source_account_id=other["account_id"], source_description=other["description"],
-                note=g.note,
+                note=g.note, **({"loan_id": g.loan_id, "loan_role": g.loan_role} if g.loan_id else {}),
             )
             for r, amount in zip(allocatable, amounts):
                 # Only spending can cross a budget: no alerts for the rest.
@@ -504,6 +537,7 @@ async def apply_groups(
             "transfer_reason_name": reason["name"] if reason else None,
             "is_refund": g.refund,
             "kind": kind,
+            "loan_id": g.loan_id, "loan_role": g.loan_role,
             "other_account_id": other["account_id"],
             "remember": g.remember,
             "allocated": [r["id"] for r in allocatable],
@@ -794,7 +828,8 @@ async def edit_allocation(
     elif row["is_transfer"]:
         released = await unpair_hand_filed(conn, user_id=user_id, transaction_ids=[transaction_id], secret=secret)
     # One line of its payee: remembered as the payee's latest choice, no shared vote.
-    group = replace(group, transaction_ids=[transaction_id], replace=True, per_line=True)
+    group = replace(group, transaction_ids=[transaction_id], replace=True, per_line=True,
+                    retained_loan_id=row.get("existing_loan_id"))
     result = await apply_groups(conn, user_id=user_id, groups=[group], secret=secret)
     return result, released
 

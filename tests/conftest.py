@@ -104,3 +104,12 @@ def closed_periods(monkeypatch):
     for name in ("closed_transaction_ids", "closed_dates", "import_has_closed_rows"):
         monkeypatch.setattr(f"app.repositories.closed_periods.{name}", getattr(state, name))
     return state
+
+
+@pytest.fixture
+def allocation_pool():
+    from unittest.mock import AsyncMock, MagicMock
+
+    pool = MagicMock()
+    pool.acquire.return_value.__aenter__.return_value = MagicMock(execute=AsyncMock())
+    return pool

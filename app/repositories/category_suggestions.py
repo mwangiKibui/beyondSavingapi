@@ -67,7 +67,7 @@ async def get_import_rows(
                pair.id AS paired_transaction_id, pair.txn_date AS paired_txn_date,
                pair.account_nickname AS paired_account_nickname,
                COALESCE(alloc.total, 0) AS allocated,
-               alloc.category_id, alloc.transfer_reason_id, alloc.transfer_reason_name,
+               alloc.category_id, alloc.loan_id, alloc.loan_role, alloc.transfer_reason_id, alloc.transfer_reason_name,
                alloc.source_account_id, alloc.source_account_name, alloc.source_description, alloc.note,
                COALESCE(alloc.category_count, 0) AS category_count,
                COALESCE(alloc.has_uncategorised, false) AS has_uncategorised
@@ -76,6 +76,10 @@ async def get_import_rows(
             SELECT SUM(al.original_amount) AS total,
                    CASE WHEN COUNT(*) = COUNT(al.category_id) AND COUNT(DISTINCT al.category_id) = 1
                         THEN MIN(al.category_id::text)::uuid END AS category_id,
+                   CASE WHEN COUNT(al.loan_id) = COUNT(*) AND COUNT(DISTINCT al.loan_id) = 1
+                        AND COUNT(DISTINCT al.loan_role) = 1 THEN MIN(al.loan_id::text)::uuid END AS loan_id,
+                   CASE WHEN COUNT(al.loan_id) = COUNT(*) AND COUNT(DISTINCT al.loan_id) = 1
+                        AND COUNT(DISTINCT al.loan_role) = 1 THEN MIN(al.loan_role) END AS loan_role,
                    COUNT(DISTINCT al.category_id) AS category_count,
                    bool_or(al.category_id IS NULL) AS has_uncategorised,
                    -- ab-285: filed as a Funds transfer under one reason.
@@ -212,7 +216,7 @@ async def get_owner(pool: asyncpg.Pool, *, user_id: UUID) -> dict:
 
 
 async def get_user_categories(pool: asyncpg.Pool, *, user_id: UUID) -> list[dict]:
-    rows = await pool.fetch("SELECT id, name, type, entry_type FROM categories WHERE user_id = $1", user_id)
+    rows = await pool.fetch("SELECT id, name, type, entry_type, is_default FROM categories WHERE user_id = $1", user_id)
     return [dict(row) for row in rows]
 
 

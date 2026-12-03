@@ -31,6 +31,8 @@ API = "app.api.statement_imports"
 
 
 class FakeConn:
+    execute = AsyncMock()
+
     @asynccontextmanager
     async def transaction(self):
         yield

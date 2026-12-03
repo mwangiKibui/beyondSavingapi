@@ -41,6 +41,7 @@ from app.repositories.row_handling import (
     unlink_transfer,
 )
 from app.services.allocations import CATEGORY_TYPE_FOR_DIRECTION
+from app.services.loan_allocations import LoanRole, owned_loans, validate_category, validate_link
 from app.services.closed_periods import assert_open, closed_ids
 from app.services.merchant_keys import extract_key
 from app.services.row_handling import (
@@ -403,7 +404,8 @@ async def unpair_hand_filed(
 
 
 async def change_handled_category(
-    conn: asyncpg.Connection, *, transaction_id: UUID, user_id: UUID, category_id: UUID
+    conn: asyncpg.Connection, *, transaction_id: UUID, user_id: UUID, category_id: UUID,
+    loan_id: UUID | None = None, loan_role: LoanRole | None = None, change_loan: bool = False,
 ) -> dict:
     """Files a handled charge or loan row under another of the user's
     categories. The row stays handled."""
@@ -415,6 +417,12 @@ async def change_handled_category(
     category = await get_category(conn, category_id=category_id, user_id=user_id)
     if category is None:
         raise HandlingRejected(404, "Category not found")
+    if not change_loan:
+        loan_id, loan_role = row.get("loan_id"), row.get("loan_role")
+    if loan_id:
+        loan = (await owned_loans(conn, user_id, {loan_id}))[loan_id]
+        validate_link(loan, loan_role, row, retained=row.get("loan_id") == loan_id)
+        validate_category(loan_role, category)
     if category["type"] != CATEGORY_TYPE_FOR_DIRECTION[row["direction"]]:
         raise HandlingRejected(422, "The category's type doesn't match the row's direction")
     if float(row["amount"]) <= 0:
@@ -426,6 +434,7 @@ async def change_handled_category(
         allocations=[{
             "transaction_id": row["id"],
             "category_id": category["id"],
+            **({"loan_id": loan_id, "loan_role": loan_role} if loan_id else {}),
             "amount": float(row["amount"]),
             "currency": row["currency"],
         }],
