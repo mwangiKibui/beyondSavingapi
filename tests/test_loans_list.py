@@ -74,7 +74,7 @@ def test_returned_balance_progress_and_schedule(api, kind, status, balance, perc
                currency="KES", amount=Decimal("100.00"), balance=Decimal(balance),
                repayment_frequency="weekly", starts_on=D("2026-01-01"), ends_on=None,
                repayment_day_of_month=None, repayment_weekday=1, repayment_date=None, today=D("2026-01-10"))
-    row.update(tracking_mode="new", opening_balance=None, opening_balance_date=None, next_payment_on=None,
+    row.update(total_to_repay=None, tracking_mode="new", opening_balance=None, opening_balance_date=None, next_payment_on=None,
                payments_remaining=None, instalment=None)
     pool.fetch.return_value = [row]
     response = client.get("/loans")
@@ -82,7 +82,7 @@ def test_returned_balance_progress_and_schedule(api, kind, status, balance, perc
     assert response.json()["items"] == [dict(
         id=str(row["id"]), kind=kind, status=status, name=name, lender_name="Family",
         currency="KES", amount="100.00", balance=balance, percent_paid_off=percent, next_repayment_date=due,
-        tracking_mode="new", opening_balance=None, opening_balance_date=None, next_payment_on=None,
+        total_to_repay=None, tracking_mode="new", opening_balance=None, opening_balance_date=None, next_payment_on=None,
         payments_remaining=None, final_scheduled_payment_date=None, repayment_frequency="weekly", instalment=None,
     )]
 
@@ -125,7 +125,7 @@ def test_existing_loan_schedule_with_unknown_original(api, frequency, anchor, co
     client, pool, _ = api
     pool.fetch.return_value = [dict(
         id=uuid4(), kind="loan", status="active", name=None, lender_name="Family",
-        currency="KES", amount=None, balance=Decimal("100.00"), repayment_frequency=frequency,
+        currency="KES", amount=None, total_to_repay=None, balance=Decimal("100.00"), repayment_frequency=frequency,
         starts_on=D("2025-01-01"), ends_on=None, repayment_day_of_month=None, repayment_weekday=None,
         repayment_date=None, today=D(today), tracking_mode="existing", opening_balance=Decimal("120.00"),
         opening_balance_date=D("2025-01-01"), next_payment_on=D(anchor) if anchor else None, payments_remaining=count, instalment=None,

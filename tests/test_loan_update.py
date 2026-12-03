@@ -17,7 +17,7 @@ class LoanDB:
         self.institution = uuid4()
         self.loan = {
             "id": uuid4(), "name": "School fees", "kind": "loan", "currency": "KES",
-            "status": "active", "amount": Decimal("4500"), "lender_other": "Chama",
+            "status": "active", "amount": Decimal("4500"), "total_to_repay": None, "lender_other": "Chama",
             "institution_id": None, "ledger_account_id": uuid4(), "linked_account_id": None,
             "tracking_mode": "new", "opening_balance": None, "opening_balance_date": None,
             "next_payment_on": None, "payments_remaining": None, "linked_sub_ledger_id": None, "starts_on": date(2026, 1, 1), "repayment_frequency": "monthly",
@@ -209,3 +209,14 @@ def test_existing_overdraft_retains_its_limit(resource):
     })
     assert result.status_code == 200 and result.json()["amount"] == "4500"
     assert client.patch(path, json={"amount": None}).status_code == 422
+
+
+def test_edit_read_and_clear_contractual_total_without_altering_principal(resource):
+    client, db, path = resource
+    response = client.patch(path, json={"total_to_repay": "5000.55"})
+    assert response.status_code == 200, response.text
+    assert response.json()["amount"] == "4500"
+    assert client.get(path).json()["total_to_repay"] == "5000.55"
+    assert client.patch(path, json={"status": "closed"}).json()["total_to_repay"] == "5000.55"
+    assert client.patch(path, json={"total_to_repay": None}).json()["total_to_repay"] is None
+    assert db.ledger_updates == []

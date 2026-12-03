@@ -28,6 +28,7 @@ class LoanListItem(BaseModel):
     lender_name: str
     currency: str
     amount: Decimal | None
+    total_to_repay: Decimal | None
     tracking_mode: TrackingMode
     opening_balance: Decimal | None
     opening_balance_date: date | None

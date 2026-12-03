@@ -68,13 +68,13 @@ def final_scheduled_payment_date(frequency: str | None, anchor: date | None, cou
 # after it can change the balance; a newer debt statement takes over as the anchor.
 _LIST_LOANS = """
     SELECT l.id, l.kind, l.status, l.name, COALESCE(i.name, l.lender_other) AS lender_name,
-           l.currency, l.amount, l.tracking_mode, l.opening_balance, l.opening_balance_date,
+           l.currency, l.amount, l.total_to_repay, l.tracking_mode, l.opening_balance, l.opening_balance_date,
            l.next_payment_on, l.payments_remaining, l.instalment, l.repayment_frequency, l.repayment_weekday,
            l.repayment_day_of_month, l.repayment_date, l.ends_on,
            COALESCE(l.starts_on, l.created_at::date) AS starts_on, CURRENT_DATE AS today,
            CASE WHEN l.status = 'paid_off' THEN 0.00
                 ELSE GREATEST(0.00, COALESCE(snapshot.balance, l.opening_balance,
-                     CASE WHEN l.kind = 'loan' THEN l.amount ELSE 0.00 END)
+                     CASE WHEN l.kind = 'loan' THEN COALESCE(l.total_to_repay, l.amount) ELSE 0.00 END)
                      + COALESCE(activity.change, 0)) END AS balance
     FROM loans l
     LEFT JOIN institutions i ON i.id = l.institution_id
@@ -141,10 +141,10 @@ async def list_loans(pool: asyncpg.Pool, *, user_id: UUID, kind: str | None, sta
     items = []
     for row in rows:
         balance = row["balance"]
-        amount = row["amount"]
+        repayment_target = row["total_to_repay"] or row["amount"]
         progress = None
-        if row["kind"] == "loan" and amount is not None:
-            progress = max(Decimal(0), (amount - balance) * 100 / amount).quantize(Decimal("0.01"))
+        if row["kind"] == "loan" and repayment_target is not None:
+            progress = max(Decimal(0), (repayment_target - balance) * 100 / repayment_target).quantize(Decimal("0.01"))
         anchor = row["next_payment_on"]
         frequency = row["repayment_frequency"]
         final_date = final_scheduled_payment_date(frequency, anchor, row["payments_remaining"])

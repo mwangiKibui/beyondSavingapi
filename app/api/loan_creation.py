@@ -35,6 +35,9 @@ class OptionalLoanTerms(BaseModel):
     lender_other: Name | None = None
     interest_rate: Decimal | None = Field(default=None, ge=0, max_digits=6, decimal_places=3)
     interest_method: Literal["flat", "reducing"] | None = None
+    total_to_repay: Money | None = Field(
+        default=None, description="Contractual total for the loan, including agreed interest and fees.",
+    )
     instalment: Money | None = None
     repayment_frequency: Frequency | None = None
     repayment_day_of_month: int | None = Field(default=None, ge=1, le=31)
@@ -67,6 +70,8 @@ class CreateLoanRequest(OptionalLoanTerms):
 
     @model_validator(mode="after")
     def check_terms(self):
+        if self.kind == "overdraft" and self.total_to_repay is not None:
+            raise ValueError("A fixed total to repay applies only to a loan.")
         if self.amount is None and (self.tracking_mode == "new" or self.kind == "overdraft"):
             raise ValueError("Enter the original amount borrowed or overdraft limit.")
         if self.tracking_mode == "existing":

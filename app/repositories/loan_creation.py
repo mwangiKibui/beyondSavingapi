@@ -16,7 +16,7 @@ class CurrencyMismatch(Exception):
 
 
 LOAN_COLUMNS = """
-    id, kind, name, institution_id, lender_other, currency, amount, interest_rate, interest_method,
+    id, kind, name, institution_id, lender_other, currency, amount, total_to_repay, interest_rate, interest_method,
     instalment, repayment_frequency, repayment_day_of_month, repayment_weekday, repayment_date,
     starts_on, ends_on, tracking_mode, opening_balance, opening_balance_date, next_payment_on, payments_remaining,
     ledger_account_id, linked_account_id, linked_sub_ledger_id, status
@@ -42,6 +42,7 @@ async def create_loan(
     interest_method: str | None, instalment: Decimal | None, repayment_frequency: str | None,
     repayment_day_of_month: int | None, repayment_weekday: int | None, repayment_date: date | None,
     starts_on: date | None, ends_on: date | None, linked_account_id: UUID | None, linked_sub_ledger_id: UUID | None,
+    total_to_repay: Decimal | None = None,
     tracking_mode: str = "new", opening_balance: Decimal | None = None, opening_balance_date: date | None = None,
     next_payment_on: date | None = None, payments_remaining: int | None = None,
 ) -> dict:
@@ -90,18 +91,18 @@ async def create_loan(
                 user_id, kind, name, institution_id, lender_other, currency, amount,
                 interest_rate, interest_method, instalment, repayment_frequency,
                 repayment_day_of_month, repayment_weekday, repayment_date, starts_on, ends_on,
-                tracking_mode, opening_balance, opening_balance_date, next_payment_on, payments_remaining,
+                total_to_repay, tracking_mode, opening_balance, opening_balance_date, next_payment_on, payments_remaining,
                 ledger_account_id, linked_account_id, linked_sub_ledger_id
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                $17, $18, $19, $20, $21, $22, $23, $24
+                $17, $18, $19, $20, $21, $22, $23, $24, $25
             )
             RETURNING {LOAN_COLUMNS}
             """,
             user_id, kind, name, institution_id, lender_other, currency, amount,
             interest_rate, interest_method, instalment, repayment_frequency,
             repayment_day_of_month, repayment_weekday, repayment_date, starts_on, ends_on,
-            tracking_mode, opening_balance, opening_balance_date, next_payment_on, payments_remaining,
+            total_to_repay, tracking_mode, opening_balance, opening_balance_date, next_payment_on, payments_remaining,
             ledger_id, linked_account_id, linked_sub_ledger_id,
         )
         return dict(row)

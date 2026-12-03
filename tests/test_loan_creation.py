@@ -61,6 +61,7 @@ class Connection:
             return {
                 "id": uuid4(), "kind": kind, "name": name, "institution_id": institution,
                 "lender_other": other, "currency": currency, "amount": amount, "status": "active",
+                "total_to_repay": rest[-9], "instalment": rest[2],
                 "tracking_mode": rest[-8], "opening_balance": rest[-7], "opening_balance_date": rest[-6],
                 "next_payment_on": rest[-5], "payments_remaining": rest[-4], "repayment_frequency": rest[3],
                 "ledger_account_id": rest[-3], "linked_account_id": rest[-2], "linked_sub_ledger_id": rest[-1],
@@ -106,7 +107,8 @@ def test_sub_ledger_link_uses_its_owner_and_currency(client_db):
 
 
 @pytest.mark.parametrize("extra", [
-    {"lender_other": " "}, {"name": "a" * 101}, {"institution_id": str(uuid4())},
+    {"lender_other": " "}, {"total_to_repay": 0}, {"kind": "overdraft", "total_to_repay": 99},
+    {"name": "a" * 101}, {"institution_id": str(uuid4())},
     {"amount": "-1"}, {"amount": "0.001"}, {"amount": "10000000000000000"},
     {"repayment_day_of_month": 10}, {"repayment_frequency": "weekly", "repayment_day_of_month": 10},
     {"repayment_frequency": "monthly", "repayment_day_of_month": 32},
@@ -204,3 +206,14 @@ def test_incomplete_balance_or_schedule_is_rejected(client_db, terms):
     client, db = client_db
     assert client.post("/loans", json={**BASIC, **terms}).status_code == 422
     assert not db.writes
+
+
+@pytest.mark.parametrize("schedule", [{"repayment_frequency": "once"}, {"instalment": "200.00"}])
+def test_contractual_total_stays_separate_from_principal_without_a_schedule_date(client_db, schedule):
+    client, _ = client_db
+    result = client.post("/loans", json={**BASIC, "total_to_repay": "5500.50", **schedule})
+    assert result.status_code == 201, result.text
+    body = result.json()
+    assert body["amount"] == "5000.00" and body["total_to_repay"] == "5500.50"
+    assert body["instalment"] == schedule.get("instalment")
+    assert body["final_scheduled_payment_date"] is None
