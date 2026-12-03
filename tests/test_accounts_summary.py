@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from app.core.db import get_pool
 from app.core.security import get_current_user_id
 from app.main import app
+from app.repositories.accounts import get_currency_summary, list_accounts
 
 
 @pytest.fixture(scope="module")
@@ -91,3 +92,19 @@ def test_summary_logs_and_returns_generic_500_on_unexpected_error(
     error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert len(error_records) == 1
     assert error_records[0].exc_info is not None
+
+
+async def test_cash_summary_and_paginated_accounts_exclude_debt_ledgers():
+    pool = AsyncMock()
+    user_id = uuid4()
+    pool.fetchrow.return_value = {"total": 0}
+    pool.fetch.return_value = []
+    await get_currency_summary(pool, user_id=user_id)
+    await list_accounts(
+        pool, user_id=user_id, page=1, page_size=10, search=None, sort_by="nickname", sort_dir="asc",
+        account_type=None, currency=None, reconciliation_status=None,
+    )
+
+    # Check all three SQL statements: summary, result rows, and pagination count.
+    for call in [*pool.fetch.await_args_list, pool.fetchrow.await_args]:
+        assert "a.account_type NOT IN ('loan', 'overdraft')" in call.args[0]
