@@ -21,6 +21,9 @@ class Connection:
         self.ledger_id = uuid4()
         self.writes = []
         self.fail_insert = False
+        self.has_fuliza = False
+        self.account_type = "mobile_money"
+        self.account_provider = "M-Pesa"
 
     @asynccontextmanager
     async def acquire(self):
@@ -38,6 +41,8 @@ class Connection:
         assert "FOR NO KEY UPDATE" in sql and user == self.user_id
 
     async def fetchval(self, sql, *args):
+        if "FROM loans l" in sql:
+            return self.has_fuliza
         if "FROM institutions" in sql:
             return "Equity" if args[0] == self.institution_id else None
         if "INSERT INTO accounts" in sql:
@@ -52,7 +57,8 @@ class Connection:
                 return None
             if sub_ledger and sub_ledger != self.sub_ledger_id:
                 return None
-            return {"id": self.account_id, "currency": "USD"}
+            return {"id": self.account_id, "currency": "USD",
+                    "account_type": self.account_type, "provider": self.account_provider}
         if "INSERT INTO loans_all" in sql:
             if self.fail_insert:
                 raise RuntimeError("underlying database failure")
@@ -217,3 +223,39 @@ def test_contractual_total_stays_separate_from_principal_without_a_schedule_date
     assert body["amount"] == "5000.00" and body["total_to_repay"] == "5500.50"
     assert body["instalment"] == schedule.get("instalment")
     assert body["final_scheduled_payment_date"] is None
+
+
+@pytest.mark.parametrize("used", ["0.00", "125.30"])
+def test_linked_overdraft_accepts_dated_amount_used_without_posting_to_cash(client_db, used):
+    client, db = client_db
+    result = client.post("/loans", json={
+        "kind": "overdraft", "lender_other": "Fuliza", "linked_account_id": str(db.account_id),
+        "amount": "5000.00", "tracking_mode": "existing", "opening_balance": used,
+        "opening_balance_date": "2026-12-01",
+    })
+    assert result.status_code == 201, result.text
+    assert result.json()["opening_balance"] == used
+    assert result.json()["linked_account_id"] == str(db.account_id)
+    assert [kind for kind, _args in db.writes] == ["loan"]
+
+
+@pytest.mark.parametrize("provider", ["Fuliza M-Pesa", "Fuliza MPesa"])
+def test_cannot_create_two_active_fuliza_facilities_for_one_account(client_db, provider):
+    client, db = client_db
+    db.has_fuliza = True
+    result = client.post("/loans", json={
+        "kind": "overdraft", "lender_other": provider, "linked_account_id": str(db.account_id), "amount": 300,
+    })
+    assert result.status_code == 409
+    assert not db.writes
+
+
+@pytest.mark.parametrize("account_type,provider", [("mobile_money", "Airtel Money"), ("bank", "M-Pesa")])
+def test_linked_fuliza_requires_mpesa_account(client_db, account_type, provider):
+    client, db = client_db
+    db.account_type, db.account_provider = account_type, provider
+    result = client.post("/loans", json={
+        "kind": "overdraft", "lender_other": "Fuliza", "linked_account_id": str(db.account_id), "amount": 300,
+    })
+    assert result.status_code == 422
+    assert not db.writes
