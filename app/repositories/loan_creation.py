@@ -15,6 +15,22 @@ class CurrencyMismatch(Exception):
     """Linked debt and the account it is read from must use the same currency."""
 
 
+LOAN_COLUMNS = """
+    id, kind, name, institution_id, lender_other, currency, amount, interest_rate, interest_method,
+    instalment, repayment_frequency, repayment_day_of_month, repayment_weekday, repayment_date,
+    starts_on, ends_on, ledger_account_id, linked_account_id, linked_sub_ledger_id, status
+"""
+
+
+async def _active_lender(conn: asyncpg.Connection, institution_id: UUID) -> str:
+    name = await conn.fetchval(
+        "SELECT name FROM institutions WHERE id = $1 AND retired_at IS NULL FOR SHARE", institution_id,
+    )
+    if name is None:
+        raise LoanSourceNotFound("Lender not found.")
+    return name
+
+
 async def create_loan(
     pool: asyncpg.Pool, *, user_id: UUID, kind: str, name: str, institution_id: UUID | None,
     lender_other: str | None, currency: str | None, amount: Decimal, interest_rate: Decimal | None,
@@ -25,12 +41,7 @@ async def create_loan(
     async with pool.acquire() as conn, conn.transaction():
         provider = lender_other
         if institution_id is not None:
-            provider = await conn.fetchval(
-                "SELECT name FROM institutions WHERE id = $1 AND retired_at IS NULL FOR SHARE",
-                institution_id,
-            )
-            if provider is None:
-                raise LoanSourceNotFound("Lender not found.")
+            provider = await _active_lender(conn, institution_id)
 
         ledger_id = None
         if linked_account_id or linked_sub_ledger_id:
@@ -66,7 +77,7 @@ async def create_loan(
                 user_id, name, kind, provider, str(uuid4()), currency,
             )
         row = await conn.fetchrow(
-            """
+            f"""
             INSERT INTO loans_all (
                 user_id, kind, name, institution_id, lender_other, currency, amount,
                 interest_rate, interest_method, instalment, repayment_frequency,
@@ -75,10 +86,7 @@ async def create_loan(
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19
             )
-            RETURNING id, kind, name, institution_id, lender_other, currency, amount,
-                interest_rate, interest_method, instalment, repayment_frequency,
-                repayment_day_of_month, repayment_weekday, repayment_date, starts_on, ends_on,
-                ledger_account_id, linked_account_id, linked_sub_ledger_id, status
+            RETURNING {LOAN_COLUMNS}
             """,
             user_id, kind, name, institution_id, lender_other, currency, amount,
             interest_rate, interest_method, instalment, repayment_frequency,
@@ -86,3 +94,31 @@ async def create_loan(
             ledger_id, linked_account_id, linked_sub_ledger_id,
         )
         return dict(row)
+
+
+async def get_loan_terms(conn, *, loan_id: UUID, user_id: UUID, lock: bool = False) -> dict | None:
+    sql = f"SELECT {LOAN_COLUMNS} FROM loans WHERE id = $1 AND user_id = $2"
+    if lock:
+        sql += " FOR UPDATE"
+    row = await conn.fetchrow(sql, loan_id, user_id)
+    return dict(row) if row is not None else None
+
+
+async def save_loan_terms(
+    conn: asyncpg.Connection, *, loan_id: UUID, user_id: UUID, current: dict, changes: dict,
+) -> None:
+    # Field names here are keys of the validated UpdateLoanRequest. All values are bound parameters.
+    provider = changes.get("lender_other")
+    if changes.get("institution_id"):
+        provider = await _active_lender(conn, changes["institution_id"])
+    assignments = ", ".join(f"{field} = ${n}" for n, field in enumerate(changes, start=3))
+    await conn.execute(
+        f"UPDATE loans SET {assignments}, updated_at = now() WHERE id = $1 AND user_id = $2",
+        loan_id, user_id, *changes.values(),
+    )
+    if current["ledger_account_id"] and ("name" in changes or provider is not None):
+        await conn.execute(
+            """UPDATE accounts SET nickname = $3, provider = COALESCE($4, provider), updated_at = now()
+               WHERE id = $1 AND user_id = $2""",
+            current["ledger_account_id"], user_id, changes.get("name", current["name"]), provider,
+        )

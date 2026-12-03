@@ -6,13 +6,15 @@ from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.api.accounts import Currency
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.security import get_current_user_id
-from app.repositories.loan_creation import CurrencyMismatch, LoanSourceNotFound, create_loan
+from app.repositories.loan_creation import (
+    CurrencyMismatch, LoanSourceNotFound, create_loan, get_loan_terms, save_loan_terms,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["loans"])
@@ -20,17 +22,14 @@ router = APIRouter(tags=["loans"])
 Money = Annotated[Decimal, Field(gt=0, max_digits=18, decimal_places=2)]
 Name = Annotated[str, Field(min_length=1, max_length=100)]
 Frequency = Literal["daily", "weekly", "fortnightly", "monthly", "quarterly", "yearly", "once"]
+LoanStatus = Literal["active", "paid_off", "closed"]
 
 
-class CreateLoanRequest(BaseModel):
+class OptionalLoanTerms(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    kind: Literal["loan", "overdraft"] = "loan"
-    name: Name
     institution_id: UUID | None = None
     lender_other: Name | None = None
-    currency: Currency | None = None
-    amount: Money
     interest_rate: Decimal | None = Field(default=None, ge=0, max_digits=6, decimal_places=3)
     interest_method: Literal["flat", "reducing"] | None = None
     instalment: Money | None = None
@@ -40,6 +39,13 @@ class CreateLoanRequest(BaseModel):
     repayment_date: date | None = None
     starts_on: date | None = None
     ends_on: date | None = None
+
+
+class CreateLoanRequest(OptionalLoanTerms):
+    kind: Literal["loan", "overdraft"] = "loan"
+    name: Name
+    currency: Currency | None = None
+    amount: Money
     linked_account_id: UUID | None = None
     linked_sub_ledger_id: UUID | None = None
 
@@ -60,10 +66,16 @@ class CreateLoanRequest(BaseModel):
         return self
 
 
+class UpdateLoanRequest(OptionalLoanTerms):
+    name: Name | None = None
+    amount: Money | None = None
+    status: LoanStatus | None = None
+
+
 class CreatedLoan(CreateLoanRequest):
     id: UUID
     currency: Currency
-    status: Literal["active", "paid_off", "closed"]
+    status: LoanStatus
     ledger_account_id: UUID | None
 
 
@@ -86,4 +98,68 @@ async def create_loan_endpoint(
         raise
     except Exception:
         logger.exception("Unexpected error creating loan for user %s", user_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+
+
+@router.get("/loans/{loan_id}", response_model=CreatedLoan)
+async def get_loan_terms_endpoint(
+    loan_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+):
+    """Read the loan’s stored terms for editing."""
+    if pool is None:
+        logger.error("Database pool unavailable")
+        raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE)
+    try:
+        loan = await get_loan_terms(pool, loan_id=loan_id, user_id=user_id)
+    except Exception:
+        logger.exception("Unexpected error loading loan %s for user %s", loan_id, user_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+    if loan is None:
+        raise HTTPException(status_code=404, detail="Loan not found.")
+    return loan
+
+
+@router.patch("/loans/{loan_id}", response_model=CreatedLoan)
+async def update_loan_endpoint(
+    loan_id: UUID,
+    payload: UpdateLoanRequest,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+):
+    """Update selected terms or mark a loan paid off or closed.
+
+    Omitted fields keep their values. Send null to clear an optional field,
+    including the previous lender or repayment day when switching types.
+    """
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status_code=422, detail="Choose at least one loan field to update.")
+    if pool is None:
+        logger.error("Database pool unavailable")
+        raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE)
+    try:
+        async with pool.acquire() as conn, conn.transaction():
+            current = await get_loan_terms(conn, loan_id=loan_id, user_id=user_id, lock=True)
+            if current is None:
+                raise HTTPException(status_code=404, detail="Loan not found.")
+            # Validate against the locked version so concurrent edits to different fields compose.
+            try:
+                updated = CreatedLoan.model_validate({**current, **changes})
+            except ValidationError as exc:
+                error = exc.errors()[0]
+                field = ".".join(map(str, error["loc"]))
+                detail = error["msg"].removeprefix("Value error, ")
+                raise HTTPException(422, detail=f"{field}: {detail}" if field else detail) from None
+            changes = {field: value for field, value in changes.items() if value != current[field]}
+            if changes:
+                await save_loan_terms(conn, loan_id=loan_id, user_id=user_id, current=current, changes=changes)
+            return updated
+    except LoanSourceNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Unexpected error updating loan %s for user %s", loan_id, user_id)
         raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
