@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
     accounts,
+    loan_creation,
     admin,
     admin_keywords,
     admin_institutions,
@@ -83,6 +84,7 @@ app.add_middleware(
 
 app.include_router(auth.router)
 app.include_router(accounts.router)
+app.include_router(loan_creation.router)
 app.include_router(admin.router)
 app.include_router(admin_institutions.router)
 app.include_router(admin_merchants.router)
