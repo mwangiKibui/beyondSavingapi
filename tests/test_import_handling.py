@@ -282,3 +282,12 @@ async def test_undo_the_withdrawable_side_keeps_the_savings_side_saving(repo):
     }
     kept = repo["insert_handled_allocations"].call_args.kwargs["allocations"][0]
     assert kept["transaction_id"] == other_id and kept.get("category_id") is None
+
+
+async def test_dedicated_ledger_rows_are_handled_as_debt_even_for_known_cash_providers(repo):
+    row = {**txn("AA LOAN REPAYMENT 0000000000 AA00000AAAA0 FT00000A0A0A"), "account_type": "loan"}
+    repo["get_import_rows"].return_value = [row]
+    result = await handle_import(object(), statement_import=IMPORT, secret=SECRET)
+    assert result.counts == {"loan": 1}
+    allocation, = repo["insert_handled_allocations"].call_args.kwargs["allocations"]
+    assert allocation["category_id"] is None

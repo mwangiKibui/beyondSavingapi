@@ -48,6 +48,7 @@ def repo(monkeypatch):
     monkeypatch.setattr(f"{S}.create_profile", m["create"])
     monkeypatch.setattr(f"{S}.retire_profiles", m["retire"])
     monkeypatch.setattr(f"{S}.load_builtin_profiles", lambda: [MPESA])
+    monkeypatch.setattr(f"{S}.requeue_waiting", AsyncMock())
     return m
 
 
@@ -115,3 +116,11 @@ async def test_an_invalid_builtin_is_skipped_and_the_rest_still_load(repo, monke
 async def test_a_database_error_never_raises(repo):
     repo["builtin"].side_effect = RuntimeError("db down")
     await svc.ensure_builtin_profiles(Pool())  # logged, not raised
+
+
+async def test_installing_a_shipped_layout_wakes_waiting_uploads(repo, monkeypatch):
+    requeue = AsyncMock()
+    monkeypatch.setattr(f"{S}.requeue_waiting", requeue)
+    pool = Pool()
+    await svc.ensure_builtin_profiles(pool)
+    requeue.assert_awaited_once_with(pool, institution_id=repo["institution"].return_value, is_loan_ledger=False)

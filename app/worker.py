@@ -21,8 +21,9 @@ from app.repositories.statement_imports import (
     return_to_mapping,
     set_import_status,
     set_sub_ledger_opening_balances,
+    wait_for_lender_layout,
 )
-from app.repositories.notifications import notify_statement_ready
+from app.repositories.notifications import notify_admins_layout_waiting, notify_statement_ready
 from app.repositories.statement_profiles import (
     get_profile,
     list_active_profiles,
@@ -35,6 +36,8 @@ from app.services.ai_category_job import run_lookup
 from app.services.import_handling import handle_import_by_id
 from app.services.statement_files import file_type_of
 from app.services.layout_proposer import propose_layout
+from app.parsers.profiles.matching import is_loan_layout
+from app.services.statement_layouts import enqueue
 from app.services.statement_profiles import ProfileRead, read_with_chosen_profile, read_with_profiles
 
 logging.basicConfig(level=logging.INFO)
@@ -189,7 +192,8 @@ async def _load_profiles(pool: asyncpg.Pool, record: dict) -> list[dict]:
     if record.get("institution_id") is None:
         return []
     try:
-        return await list_active_profiles(pool)
+        profiles = await list_active_profiles(pool)
+        return [p for p in profiles if is_loan_layout(p["profile"]) == record.get("is_loan_ledger", False)]
     except Exception:
         logger.error("Loading statement profiles failed for import %s", record["id"], exc_info=True)
         return []
@@ -201,7 +205,11 @@ async def _chosen_profile(pool: asyncpg.Pool, record: dict) -> dict | None:
     if record.get("status") != "pending" or record.get("profile_id") is None:
         return None
     try:
-        return await get_profile(pool, profile_id=record["profile_id"])
+        row = await get_profile(pool, profile_id=record["profile_id"])
+        if (row and row["institution_id"] == record.get("institution_id")
+                and is_loan_layout(row["profile"]) == record.get("is_loan_ledger", False)):
+            return row
+        return None
     except Exception:
         logger.error("Loading the saved layout failed for import %s", record["id"], exc_info=True)
         return None
@@ -216,6 +224,27 @@ def _can_be_mapped(record: dict, attempt: ProfileRead) -> bool:
         and attempt.wrong_institution is None
         and record.get("institution_id") is not None
     )
+
+
+async def _await_lender_support(pool, record: dict, tried_profiles: list[dict]) -> None:
+    import_id = record["id"]
+    if not await wait_for_lender_layout(pool, import_id=import_id, profile_id=record.get("profile_id")):
+        return
+    try:
+        await notify_admins_layout_waiting(pool, import_id=import_id, provider=record["provider"])
+    except Exception:
+        logger.error("Telling admins about loan import %s failed", import_id, exc_info=True)
+    # A layout activated after the initial lookup might have scanned the
+    # waiting queue before this upload entered it. Catch that handoff here.
+    try:
+        latest = await get_import_for_processing(pool, import_id=import_id)
+        if latest and latest["status"] == "awaiting_support":
+            tried = {p["id"] for p in tried_profiles if p["institution_id"] == record.get("institution_id")}
+            active = await _load_profiles(pool, latest)
+            if any(p["institution_id"] == latest["institution_id"] and p["id"] not in tried for p in active):
+                await enqueue(import_id)
+    except Exception:
+        logger.error("Checking for a newly activated lender layout failed for %s", import_id, exc_info=True)
 
 
 async def _tell_uploader(pool: asyncpg.Pool, record: dict) -> None:
@@ -255,11 +284,14 @@ async def process_job(pool: asyncpg.Pool, import_id: str) -> None:
             logger.warning("Parse job for unknown import %s - skipping", import_id)
             return
 
-        is_mentor_sacco = record["provider"] == MENTOR_SACCO
+        if record.get("status") == "parsed":
+            return
+        is_loan_ledger = record.get("is_loan_ledger", False)
+        is_mentor_sacco = not is_loan_ledger and record["provider"] == MENTOR_SACCO
         parser = parse_mentor_sacco_statement if is_mentor_sacco else PARSERS.get(record["provider"])
         # ab-319: the bespoke parsers only read PDFs; CSV/XLSX only profiles.
         file_type = file_type_of(record.get("file_name") or "") or "pdf"
-        if file_type != "pdf":
+        if is_loan_ledger or file_type != "pdf":
             parser = None
         profiles = [] if is_mentor_sacco else await _load_profiles(pool, record)
         # ab-315: an upload waiting for support is re-read when a layout for
@@ -281,7 +313,10 @@ async def process_job(pool: asyncpg.Pool, import_id: str) -> None:
             if attempt.transactions is None:
                 detail = f"We couldn't read the whole statement with these columns: {attempt.failure}"
                 logger.warning("Import %s: saved layout %s didn't read it (%s)", import_id, chosen["id"], attempt.failure)
-                await return_to_mapping(pool, import_id=parsed_import_id, error_detail=detail)
+                if is_loan_ledger:
+                    await _await_lender_support(pool, record, profiles)
+                else:
+                    await return_to_mapping(pool, import_id=parsed_import_id, error_detail=detail)
                 return
         elif not is_mentor_sacco:
             # ab-312: fingerprint every upload; read it with a stored profile
@@ -320,6 +355,14 @@ async def process_job(pool: asyncpg.Pool, import_id: str) -> None:
                     "bespoke parser" if parser else "mapping wizard",
                 )
 
+        # Similar headings (especially in CSV exports) can match another
+        # lender. Keep the original file for support; only post verified rows
+        # when the account's own lender layout is the best match.
+        if is_loan_ledger and (attempt.transactions is None or attempt.wrong_institution):
+            if not was_waiting:
+                await _await_lender_support(pool, record, profiles)
+            return
+
         # ab-338: flagged before the upload can be marked parsed, so the
         # wizard never sees it parsed without its AI lookup running.
         lookup_begun = await begin_lookup(parsed_import_id)
@@ -333,8 +376,11 @@ async def process_job(pool: asyncpg.Pool, import_id: str) -> None:
                     transactions=attempt.transactions,
                     profile_id=attempt.profile_id,
                 )
-                await record_check_passed(pool, profile_id=attempt.profile_id)
-                if was_waiting:
+                try:
+                    await record_check_passed(pool, profile_id=attempt.profile_id)
+                except Exception:
+                    logger.error("Recording a successful layout check failed for %s", import_id, exc_info=True)
+                if was_waiting or (is_loan_ledger and chosen and chosen.get("source") == "admin"):
                     await _tell_uploader(pool, record)
                 logger.info(
                     "Import %s (provider %s) read by profile %s v%s (%d rows)",

@@ -145,6 +145,9 @@ async def retire_other_active(conn, *, institution_id: UUID, fingerprint: str, k
         """
         UPDATE statement_profiles SET status = 'retired', updated_at = now()
         WHERE institution_id = $1 AND fingerprint = $2 AND id <> $3 AND status = 'active'
+          AND (profile @> '{"table":{"columns":[{"role":"balance_owed"}]}}') =
+              (SELECT active.profile @> '{"table":{"columns":[{"role":"balance_owed"}]}}'
+               FROM statement_profiles active WHERE active.id = $3)
         RETURNING id
         """,
         institution_id,

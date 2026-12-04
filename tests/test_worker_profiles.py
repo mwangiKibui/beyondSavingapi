@@ -85,6 +85,8 @@ def job(monkeypatch):
     monkeypatch.setattr("app.worker.record_check_failed", m.check_failed)
     m.handle = AsyncMock()
     monkeypatch.setattr("app.worker._handle_rows", m.handle)
+    m.wait_for_lender = AsyncMock(return_value=True)
+    monkeypatch.setattr("app.worker.wait_for_lender_layout", m.wait_for_lender)
     m.status = AsyncMock()
     monkeypatch.setattr("app.worker.set_import_status", m.status)
     m.ready = AsyncMock()
@@ -376,3 +378,93 @@ async def test_a_saved_layout_that_cant_be_loaded_falls_back_to_matching(pool, j
     await process_job(pool, str(job.import_id))
     assert len(job.insert.call_args.kwargs["transactions"]) == 6
     job.back.assert_not_called()
+
+
+@pytest.mark.parametrize("provider,institution", [("Sample Bank", INSTITUTION), ("Mentor Sacco", INSTITUTION), ("New lender", None)])
+async def test_unsupported_loan_ledger_waits_without_reading_as_cash(pool, job, monkeypatch, provider, institution):
+    job.record.update(provider=provider, institution_id=institution, is_loan_ledger=True)
+    job.profiles.return_value = [candidate()]
+    job.parsers[provider] = MagicMock(return_value=[])
+    notify = AsyncMock()
+    monkeypatch.setattr("app.worker.notify_admins_layout_waiting", notify)
+    await process_job(pool, str(job.import_id))
+    job.insert.assert_not_called()
+    job.parsers[provider].assert_not_called()
+    job.failed.assert_not_called()
+    job.fingerprint.assert_awaited_once()
+    job.wait_for_lender.assert_awaited_once_with(pool, import_id=job.import_id, profile_id=None)
+    notify.assert_awaited_once_with(pool, import_id=job.import_id, provider=provider)
+
+
+async def test_waiting_loan_ledger_retries_only_lender_layouts_and_notifies_on_success(pool, job, monkeypatch):
+    from app.services.statement_profiles import ProfileRead
+
+    lender_layout = candidate()
+    lender_layout["profile"] = {"table": {"columns": [{"role": "balance_owed"}]}}
+    job.profiles.return_value = [candidate(), lender_layout]
+    job.record.update(is_loan_ledger=True, status="awaiting_support")
+    read = MagicMock(return_value=ProfileRead(profile_id=lender_layout["id"], transactions=[]))
+    monkeypatch.setattr("app.worker.read_with_profiles", read)
+    await process_job(pool, str(job.import_id))
+    assert read.call_args.kwargs["candidates"] == [lender_layout]
+    assert job.parsed.call_args.kwargs["profile_id"] == lender_layout["id"]
+    job.ready.assert_awaited_once()
+
+
+async def test_repeated_job_leaves_parsed_loan_upload_intact(pool, job):
+    job.record.update(is_loan_ledger=True, status="parsed")
+    await process_job(pool, str(job.import_id))
+    job.storage.get_object.assert_not_called()
+    job.status.assert_not_called()
+
+
+async def test_similar_foreign_lender_layout_keeps_upload_waiting_for_its_own_lender(pool, job, monkeypatch):
+    from app.services.statement_profiles import ProfileRead
+
+    job.record.update(is_loan_ledger=True)
+    monkeypatch.setattr("app.worker.read_with_profiles", MagicMock(return_value=ProfileRead(
+        fingerprint="shape", wrong_institution="Another lender",
+    )))
+    monkeypatch.setattr("app.worker.notify_admins_layout_waiting", AsyncMock())
+    await process_job(pool, str(job.import_id))
+    job.failed.assert_not_awaited()
+    job.insert.assert_not_awaited()
+    job.wait_for_lender.assert_awaited_once_with(pool, import_id=job.import_id, profile_id=None)
+
+
+async def test_lender_layout_activated_during_initial_parse_requeues_the_file(pool, job, monkeypatch):
+    job.record.update(is_loan_ledger=True)
+    pending = job.record.copy()
+    waiting = {**pending, "status": "awaiting_support"}
+    monkeypatch.setattr("app.worker.get_import_for_processing", AsyncMock(side_effect=[pending, waiting]))
+    lender_layout = candidate()
+    lender_layout["profile"] = {"table": {"columns": [{"role": "balance_owed"}]}}
+    job.profiles.side_effect = [[], [lender_layout]]
+    enqueue = AsyncMock()
+    monkeypatch.setattr("app.worker.enqueue", enqueue)
+    monkeypatch.setattr("app.worker.notify_admins_layout_waiting", AsyncMock())
+    await process_job(pool, str(job.import_id))
+    enqueue.assert_awaited_once_with(job.import_id)
+    job.failed.assert_not_awaited()
+
+
+async def test_followup_lookup_error_leaves_loan_in_support_queue(pool, job, monkeypatch):
+    job.record.update(is_loan_ledger=True)
+    monkeypatch.setattr("app.worker.get_import_for_processing", AsyncMock(side_effect=[job.record, RuntimeError("busy")]))
+    monkeypatch.setattr("app.worker.notify_admins_layout_waiting", AsyncMock())
+    await process_job(pool, str(job.import_id))
+    job.wait_for_lender.assert_awaited_once()
+    job.failed.assert_not_awaited()
+
+
+async def test_cash_upload_skips_lender_layout_even_when_it_has_the_same_fingerprint(pool, job, monkeypatch):
+    lender_layout = candidate()
+    lender_layout["profile"] = {"table": {"columns": [{"role": "balance_owed"}]}}
+    cash_layout = candidate()
+    job.profiles.return_value = [lender_layout, cash_layout]
+    from app.services.statement_profiles import read_with_profiles
+    read = MagicMock(wraps=read_with_profiles)
+    monkeypatch.setattr("app.worker.read_with_profiles", read)
+    await process_job(pool, str(job.import_id))
+    assert read.call_args.kwargs["candidates"] == [cash_layout]
+    assert job.parsed.call_args.kwargs["profile_id"] == cash_layout["id"]
