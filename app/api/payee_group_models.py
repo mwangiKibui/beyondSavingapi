@@ -49,6 +49,7 @@ class GroupRow(BaseModel):
     # A transfer's other side (account nickname or the name the user gave).
     other_side: str | None = None
     # ab-340: what the user picked as the other side, so Edit starts on it.
+    other_sub_ledger_id: UUID | None = None
     other_account_id: UUID | None = None
     someone_else_name: str | None = None
     # ab-288: the user's own words for the row ("Other" + a note).
@@ -74,6 +75,7 @@ class GroupSuggestion(BaseModel):
     transfer_reason_id: UUID | None = None
     # ab-347: a transfer's other side - one of the user's accounts (their
     # own M-Pesa number on the row).
+    other_sub_ledger_id: UUID | None = None
     other_account_id: UUID | None = None
     other_account_name: str | None = None
 
@@ -122,6 +124,7 @@ class PayeeGroup(BaseModel):
     # A transfer's other side (account nickname or the name the user gave).
     other_side: str | None = None
     # ab-340: what the user picked as the other side, so Edit starts on it.
+    other_sub_ledger_id: UUID | None = None
     other_account_id: UUID | None = None
     someone_else_name: str | None = None
     apply_id: UUID | None = None

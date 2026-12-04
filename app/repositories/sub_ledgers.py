@@ -38,7 +38,7 @@ async def get_sub_ledgers_by_ids(pool: asyncpg.Pool, *, sub_ledger_ids: list[UUI
         return []
     rows = await pool.fetch(
         """
-        SELECT sl.id, sl.name
+        SELECT sl.id, sl.name, sl.account_id, a.is_active
         FROM sub_ledgers sl
         JOIN accounts a ON a.id = sl.account_id
         WHERE sl.id = ANY($1::uuid[]) AND a.user_id = $2

@@ -110,7 +110,7 @@ def _suggestion_id(s: dict) -> tuple:
     # A Funds transfer (ab-285) never merges with a category of the same name.
     # ab-347: a transfer to another of the user's accounts is its own choice.
     return (s.get("kind", "category"), s["category_id"], s["category_name"].strip().lower(),
-            s.get("other_account_id"))
+            s.get("other_account_id"), s.get("other_sub_ledger_id"))
 
 
 def group_suggestion(suggestions: list[dict | None]) -> dict | None:
@@ -228,6 +228,7 @@ def build_groups(
             "other_side": _same([other_side(r) for r in members]),
             # ab-340: the account or name the user gave, so Edit starts on it.
             "other_account_id": _same([r.get("source_account_id") for r in members]),
+            "other_sub_ledger_id": _same([r.get("source_sub_ledger_id") for r in members]),
             "someone_else_name": _same([r.get("source_description") for r in members]),
             # ab-285: every row filed as a Funds transfer under one reason.
             "transfer_reason_id": _same([r.get("transfer_reason_id") for r in members]),
@@ -265,6 +266,7 @@ def build_groups(
                     "sub_ledger_role": r.get("sub_ledger_role"),
                     "other_side": other_side(r),
                     "other_account_id": r.get("source_account_id"),
+                    "other_sub_ledger_id": r.get("source_sub_ledger_id"),
                     "someone_else_name": r.get("source_description"),
                     "note": r.get("note"),
                     "apply_id": r.get("apply_id"),

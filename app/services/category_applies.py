@@ -32,6 +32,7 @@ from app.repositories.category_suggestions import (
     upsert_merchant_votes,
     upsert_number_votes,
 )
+from app.repositories.sub_ledgers import get_sub_ledgers_by_ids
 from app.repositories.accounts import DuplicateAccount, create_account, get_account
 from app.services.ai_categories import load_ai_context
 from app.services.limits import ACCOUNTS_MAX, enforce_limit
@@ -110,6 +111,7 @@ class ApplyGroup:
     # ab-285, transfers only - the other side, at most one of: one of the
     # user's accounts, an account added now (nickname, account_type,
     # provider, account_number, currency), or someone else (private name).
+    other_sub_ledger_id: UUID | None = None
     other_account_id: UUID | None = None
     new_account: dict | None = None
     someone_else_name: str | None = None
@@ -179,7 +181,7 @@ def _normalise(g: ApplyGroup, row: dict) -> ApplyGroup:
         raise AllocationRejected(422, "Money in is saving only on a SACCO deposits or shares sub-ledger")
     if kind == NO_ALLOCATION:
         if (g.category_id or g.new_category_name or g.use_suggestion or g.transfer_reason_id or g.refund
-                or g.other_account_id or g.new_account or g.someone_else_name):
+                or g.other_sub_ledger_id or g.other_account_id or g.new_account or g.someone_else_name):
             raise AllocationRejected(422, "No allocation takes no category, reason or other account")
         return replace(g, remember=False, label=None)
     if kind in HANDLED_AS_FOR_KIND:
@@ -399,7 +401,7 @@ async def apply_groups(
     targets: list[tuple[str, object]] = []
     to_create: dict[tuple[str, str], str] = {}
     for g in groups:
-        has_other_side = g.other_account_id is not None or g.new_account is not None or g.someone_else_name
+        has_other_side = g.other_sub_ledger_id is not None or g.other_account_id is not None or g.new_account is not None or g.someone_else_name
         if has_other_side and not _is_transfer(g):
             raise AllocationRejected(422, "Only a Funds transfer takes where the money came from or went to")
         if g.kind == NO_ALLOCATION:
@@ -514,6 +516,7 @@ async def apply_groups(
                 conn, apply_id=apply_id, transaction_ids=[r["id"] for r in allocatable], category_id=category_id,
                 amounts=amounts, currencies=[r["currency"] for r in allocatable], transfer_reason_id=reason_id,
                 source_account_id=other["account_id"], source_description=other["description"],
+                **({"source_sub_ledger_id": g.other_sub_ledger_id} if g.other_sub_ledger_id else {}),
                 note=g.note, **({"loan_id": g.loan_id, "loan_role": g.loan_role} if g.loan_id else {}),
             )
             for r, amount in zip(allocatable, amounts):
@@ -529,7 +532,7 @@ async def apply_groups(
         if g.remember and allocatable:
             if is_transfer:
                 await _remember_transfer(conn, user_id=user_id, rows=allocatable, keys=keys, directory=directory,
-                                         reason_id=reason_id, per_line=g.per_line,
+                                         reason_id=reason_id, other=other, sub_ledger_id=g.other_sub_ledger_id, per_line=g.per_line,
                                          learn_softly=g.learn_softly)
             else:
                 await _remember(conn, user_id=user_id, rows=allocatable, keys=keys, directory=directory,
@@ -558,7 +561,7 @@ async def apply_groups(
 
     # ab-285: a transfer from/to one of the user's accounts pairs with that
     # account's row when its statement is already uploaded.
-    if any(o["account_id"] is not None for o in others):
+    if any(o["account_id"] is not None for o in others) or any(g.other_sub_ledger_id for g in groups):
         await pair_hand_filed_transfers(conn, user_id=user_id)
 
     if remembered:
@@ -598,16 +601,25 @@ async def _resolve_other_sides(conn, *, user_id: UUID, groups: list[ApplyGroup],
     account must be the user's (two-user isolation) and not the rows' own
     account; an account added from the drawer is created here, in the same
     save, with the same checks (and accounts_max limit) as POST /accounts."""
+    requested = [g.other_sub_ledger_id for g in groups if g.other_sub_ledger_id]
+    sub_ledgers = {}
+    if requested:
+        ledgers = await get_sub_ledgers_by_ids(conn, sub_ledger_ids=requested, user_id=user_id)
+        sub_ledgers = {s["id"]: s for s in ledgers}
     out, created = [], []
     for g in groups:
-        given = sum([g.other_account_id is not None, g.new_account is not None, bool(g.someone_else_name)])
+        given = sum([g.other_sub_ledger_id is not None, g.other_account_id is not None, g.new_account is not None, bool(g.someone_else_name)])
         if given > 1:
             raise AllocationRejected(422, "Pick one of: one of your accounts, a new account, or someone else")
         own_accounts = {rows_by_id[t]["account_id"] for t in g.transaction_ids}
         account_id = None
-        if g.other_account_id is not None:
+        if g.other_sub_ledger_id is not None:
+            ledger = sub_ledgers.get(g.other_sub_ledger_id)
+            if not ledger or not ledger["is_active"] or ledger["account_id"] in own_accounts:
+                raise AllocationRejected(422, "Choose a sub-ledger on another active account")
+        elif g.other_account_id is not None:
             other = await get_account(conn, account_id=g.other_account_id, user_id=user_id)
-            if other is None:
+            if other is None or not other.get("is_active", True):
                 raise AllocationRejected(422, "Account not found")
             account_id = g.other_account_id
             if account_id in own_accounts:
@@ -665,11 +677,15 @@ def _split_by_suggestion(groups: list[ApplyGroup], group_keys: list[str], previe
             # the others learn as line choices (no forced top, no vote).
             minority = len(split) > 1 and sid != main
             # ab-347: the suggestion's other account, unless one was given.
-            other = s.get("other_account_id")
-            given = g.other_account_id is not None or g.new_account is not None or g.someone_else_name
+            destination = {}
+            if s.get("other_sub_ledger_id"):
+                destination["other_sub_ledger_id"] = s["other_sub_ledger_id"]
+            elif s.get("other_account_id"):
+                destination["other_account_id"] = s["other_account_id"]
+            given = g.other_sub_ledger_id is not None or g.other_account_id is not None or g.new_account is not None or g.someone_else_name
             out_groups.append(replace(g, transaction_ids=ids, suggestion=s, per_line=g.per_line or minority,
                                       learn_softly=minority,
-                                      **({"other_account_id": other} if other and not given else {})))
+                                      **({} if given else destination)))
             out_keys.append(gk)
     return out_groups, out_keys
 
@@ -776,7 +792,8 @@ async def _save_person_label(conn, *, user_id: UUID, rows: list[dict], keys: dic
 
 
 async def _remember_transfer(conn, *, user_id: UUID, rows: list[dict], keys: dict, directory: Directory,
-                             reason_id: UUID, per_line: bool = False, learn_softly: bool = False) -> None:
+                             reason_id: UUID, other: dict, sub_ledger_id: UUID | None,
+                             per_line: bool = False, learn_softly: bool = False) -> None:
     """ab-285: a remembered transfer is a private saved choice only - no
     shared merchant/number vote and no keyword learning, for any payee."""
     preferences: dict[tuple, dict] = {}
@@ -790,6 +807,8 @@ async def _remember_transfer(conn, *, user_id: UUID, rows: list[dict], keys: dic
         preferences[k] = {
             "key_kind": rk[0], "key_value": rk[1], "provider": rk[2], "account_hash": key.account_hash,
             "direction": r["direction"], "category_id": None, "transfer_reason_id": reason_id,
+            **({"source_account_id": other["account_id"]} if other["account_id"] else {}),
+            **({"source_sub_ledger_id": sub_ledger_id} if sub_ledger_id else {}),
         }
         amounts.setdefault(k, []).append(float(r["amount"]))
     for k, p in preferences.items():
@@ -918,7 +937,8 @@ async def apply_earlier(conn: asyncpg.Connection, *, user_id: UUID, apply_id: UU
         source = await get_apply_source(conn, apply_id=apply_id)
         group = ApplyGroup(
             transaction_ids=waiting, transfer_reason_id=applied["transfer_reason_id"],
-            other_account_id=source["source_account_id"], someone_else_name=source["source_description"],
+            other_account_id=source["source_account_id"], other_sub_ledger_id=source.get("source_sub_ledger_id"),
+            someone_else_name=source["source_description"],
         )
     else:
         group = ApplyGroup(

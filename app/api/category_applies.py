@@ -65,6 +65,7 @@ class AllocationChoiceRequest(LoanLink):
     # ab-285, transfers only - where the money came from (money in) or went
     # to (money out); at most one. someone_else_name is private to the user.
     other_account_id: UUID | None = None
+    other_sub_ledger_id: UUID | None = None
     new_account: NewAccountRequest | None = None
     someone_else_name: str | None = None
     # ab-286: money in filed as a refund of an expense category (with

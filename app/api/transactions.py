@@ -39,11 +39,12 @@ from app.repositories.transactions import (
     lock_allocation_rows,
     update_allocation,
 )
-from app.repositories.transfer_reasons import get_transfer_reasons_by_ids
+from app.repositories.row_handling import get_or_create_transfer_reason
+from app.repositories.transfer_reasons import BETWEEN_MY_ACCOUNTS, get_transfer_reasons_by_ids
 from app.services.import_handling import HandlingRejected, change_handled_category, undo_handling
 from app.services.category_applies import ApplyGroup, apply_groups, edit_allocation
 from app.services.transaction_delete import delete_manual_transaction, restore_manual_transaction
-from app.services.rule_updates import remember_preferred
+from app.services.rule_updates import RuleChoice, TransferPreference, remember_preferred
 from app.services.closed_periods import CLOSED_PERIOD, closed_ids
 from app.repositories import closed_periods as closed_periods_repo
 from app.repositories.category_suggestions import get_user_categories
@@ -255,7 +256,7 @@ async def get_transaction_endpoint(
 
 
 class AllocationCreateItem(LoanLink):
-    kind: Literal["borrowed"] | None = None
+    kind: Literal["borrowed", "transfer"] | None = None
     category_id: UUID | None = None
     # Transfer-shaped split (ab-134) - exactly one of category_id or
     # transfer_reason_id may be set (both null is the existing reconciled-
@@ -273,17 +274,20 @@ class AllocationCreateItem(LoanLink):
     refund: bool = False
 
 
+class CreateAllocationsResponse(TransactionDetailResponse):
+    rule_remembered: bool
+
+
 class CreateAllocationsRequest(BaseModel):
     allocations: list[AllocationCreateItem] = Field(min_length=1)
-    # ab-253 "use this from now on": when every split uses one category,
-    # make it the category suggested for this payee on future statements.
+    # For statement rows, remember one category or one complete funds transfer.
     update_rule: bool = False
 
 
 @dataclass
 class _AllocationEffects:
     alerts: dict[tuple[UUID, date, str], Decimal] = field(default_factory=dict)
-    remember: dict[UUID, UUID] = field(default_factory=dict)
+    remember: dict[UUID, RuleChoice] = field(default_factory=dict)
 
 
 async def _write_allocations(pool, user_id, ids, operation, *args):
@@ -310,14 +314,13 @@ async def _write_allocations(pool, user_id, ids, operation, *args):
                                          currency=currency, new_amount=amount)
     except Exception:
         logger.exception("Unexpected error generating budget alerts for user %s", user_id)
-    if effects.remember:
-        await _remember(pool, user_id=user_id, category_by_transaction=effects.remember)
-    return result
+    remembered = await _remember(pool, user_id=user_id, choice_by_transaction=effects.remember)
+    return result, remembered
 
 
 @router.post(
     "/{transaction_id}/allocations",
-    response_model=TransactionDetailResponse,
+    response_model=CreateAllocationsResponse,
     status_code=status.HTTP_201_CREATED,
 )
 async def create_allocations_endpoint(
@@ -326,7 +329,8 @@ async def create_allocations_endpoint(
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
 ) -> dict:
-    return await _write_allocations(pool, user_id, [transaction_id], _create_allocations, transaction_id, body)
+    result, remembered = await _write_allocations(pool, user_id, [transaction_id], _create_allocations, transaction_id, body)
+    return {**result, "rule_remembered": bool(remembered)}
 
 
 async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
@@ -348,8 +352,16 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
         # still the existing reconciled-no-category case. When it's
         # transfer-shaped, its source is exactly one of a tracked account,
         # a tracked sub-ledger, or a free-text description, never several.
+        default_reason_id = None
         effective_source_descriptions: dict[int, str | None] = {}
         for index, item in enumerate(body.allocations, start=1):
+            if item.kind == "transfer":
+                if item.loan_role or item.loan_id or item.refund or item.category_id:
+                    raise AllocationRejected(422, "A funds transfer cannot also be a loan, refund or category split.")
+                if item.transfer_reason_id is None:
+                    if default_reason_id is None:
+                        default_reason_id = await get_or_create_transfer_reason(pool, user_id=user_id, name=BETWEEN_MY_ACCOUNTS)
+                    item.transfer_reason_id = default_reason_id
             if item.category_id is not None and item.transfer_reason_id is not None:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -515,15 +527,22 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
                 key = (item.category_id, transaction["txn_date"], transaction["currency"])
                 effects.alerts[key] = effects.alerts.get(key, Decimal(0)) + Decimal(str(item.amount))
 
-        # ab-253: never breaks the allocation either.
-        split_categories = {item.category_id for item in body.allocations}
-        if (
-            body.update_rule
-            and len(split_categories) == 1
-            and None not in split_categories
-            and all(item.transfer_reason_id is None for item in body.allocations)
-        ):
-            effects.remember[transaction_id] = split_categories.pop()
+        if body.update_rule and transaction.get("import_id") is not None:
+            categories = {item.category_id for item in body.allocations}
+            first = body.allocations[0]
+            if (len(categories) == 1 and first.category_id is not None
+                    and categories_by_id[first.category_id].get("entry_type") != "saving"):
+                effects.remember[transaction_id] = first.category_id
+            elif len(body.allocations) == 1 and first.transfer_reason_id and (
+                first.source_account_id or first.source_sub_ledger_id or effective_source_descriptions[1]
+            ):
+                # Keep a free-text counterparty on the allocation only. Named
+                # accounts and sub-ledgers are the destinations saved for reuse.
+                effects.remember[transaction_id] = TransferPreference(
+                    transfer_reason_id=first.transfer_reason_id,
+                    source_account_id=first.source_account_id,
+                    source_sub_ledger_id=first.source_sub_ledger_id,
+                )
 
         transaction = await get_transaction(pool, transaction_id=transaction_id, user_id=user_id)
         allocations = await get_allocations(pool, transaction_id=transaction_id)
@@ -543,20 +562,21 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
     return {**transaction, "allocations": allocations}
 
 
-async def _remember(pool: asyncpg.Pool, *, user_id: UUID, category_by_transaction: dict[UUID, UUID]) -> None:
+async def _remember(pool: asyncpg.Pool, *, user_id: UUID, choice_by_transaction: dict[UUID, RuleChoice]) -> int:
     """update_rule (ab-253): logged on failure, never fails the request -
     the allocations are already saved."""
-    if not category_by_transaction:
-        return
+    if not choice_by_transaction:
+        return 0
     try:
-        await remember_preferred(
+        return await remember_preferred(
             pool,
             user_id=user_id,
-            category_by_transaction=category_by_transaction,
+            choice_by_transaction=choice_by_transaction,
             secret=get_settings().suggestion_key_secret,
         )
     except Exception:
-        logger.error("Unexpected error remembering categories for user %s", user_id, exc_info=True)
+        logger.error("Unexpected error remembering payee choices for user %s", user_id, exc_info=True)
+        return 0
 
 
 class EditAllocationResponse(TransactionDetailResponse):
@@ -641,7 +661,8 @@ async def update_allocation_endpoint(
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
 ) -> dict:
-    return await _write_allocations(pool, user_id, [transaction_id], _update_allocation, transaction_id, allocation_id, body)
+    result, _ = await _write_allocations(pool, user_id, [transaction_id], _update_allocation, transaction_id, allocation_id, body)
+    return result
 
 
 async def _update_allocation(transaction_id, allocation_id, body, *, user_id, pool, effects):
@@ -761,6 +782,7 @@ async def _update_allocation(transaction_id, allocation_id, body, *, user_id, po
             category_changed
             and category_id is not None
             and not is_refund
+            and found[0].get("entry_type") != "saving"
             and transaction.get("import_id") is not None
             and all(
                 a["transfer_reason_id"] is None and str(a["category_id"]) == str(category_id) for a in others
@@ -896,6 +918,7 @@ class BulkAllocateRequest(LoanLink):
 
 
 class BulkAllocateResponse(BaseModel):
+    remembered_count: int
     updated: list[UUID]
     skipped: list[UUID]
 
@@ -907,7 +930,8 @@ async def bulk_allocate_endpoint(
     pool: asyncpg.Pool | None = Depends(get_pool),
 ) -> dict:
     ids = body.transaction_ids or [item.transaction_id for item in body.allocations or []]
-    return await _write_allocations(pool, user_id, ids, _bulk_allocate, body)
+    result, remembered = await _write_allocations(pool, user_id, ids, _bulk_allocate, body)
+    return {**result, "remembered_count": remembered}
 
 
 async def _bulk_allocate(body, *, user_id, pool, effects):
@@ -995,7 +1019,9 @@ async def _bulk_allocate(body, *, user_id, pool, effects):
         ) from None
 
     if body.update_rule:
-        effects.remember.update((tid, cid) for tid, cid in zip(plan.transaction_ids, plan.category_ids) if cid is not None)
+        for tid, cid in zip(plan.transaction_ids, plan.category_ids):
+            if cid and transactions_by_id[tid].get("import_id") and categories_by_id[cid].get("entry_type") != "saving":
+                effects.remember[tid] = cid
 
     return {"updated": plan.updated, "skipped": plan.skipped}
 

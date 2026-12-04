@@ -55,7 +55,8 @@ async def get_categorised_here_rows(pool: asyncpg.Pool | asyncpg.Connection, *, 
                si.created_at AS import_created_at, t.handled_as, t.handled_reason,
                t.sub_ledger_id, sl.name AS sub_ledger_name, sl.role AS sub_ledger_role,
                al.category_id, al.loan_id, al.loan_role, al.transfer_reason_id, tr.name AS transfer_reason_name,
-               al.source_account_id, sa.nickname AS source_account_name, al.source_description, al.note,
+               COALESCE(al.source_account_id, dest_sl.account_id) AS source_account_id,
+               al.source_sub_ledger_id, sa.nickname AS source_account_name, al.source_description, al.note,
                al.apply_id, ca.created_at AS applied_at
         FROM category_applies ca
         JOIN allocations al ON al.apply_id = ca.id
@@ -64,7 +65,8 @@ async def get_categorised_here_rows(pool: asyncpg.Pool | asyncpg.Connection, *, 
         LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
         LEFT JOIN statement_imports si ON si.id = t.import_id
         LEFT JOIN transfer_reasons tr ON tr.id = al.transfer_reason_id
-        LEFT JOIN accounts sa ON sa.id = al.source_account_id
+        LEFT JOIN sub_ledgers dest_sl ON dest_sl.id = al.source_sub_ledger_id
+        LEFT JOIN accounts sa ON sa.id = COALESCE(al.source_account_id, dest_sl.account_id)
         WHERE ca.user_id = $1
           AND a.user_id = $1
           AND ca.import_id IS NULL
@@ -168,6 +170,7 @@ async def insert_applied_allocations(
     transfer_reason_id: UUID | None = None,
     source_account_id: UUID | None = None,
     source_description: str | None = None,
+    source_sub_ledger_id: UUID | None = None,
     note: str | None = None,
     loan_id: UUID | None = None, loan_role: str | None = None,
 ) -> None:
@@ -179,8 +182,8 @@ async def insert_applied_allocations(
         """
         INSERT INTO allocations
             (transaction_id, category_id, transfer_reason_id, source_account_id, source_description,
-             original_amount, original_currency, amount, currency, apply_id, note, loan_id, loan_role)
-        SELECT transaction_id, $2, $6, $7, $8, amount, currency, amount, currency, $1, $9, $10, $11
+             original_amount, original_currency, amount, currency, apply_id, note, loan_id, loan_role, source_sub_ledger_id)
+        SELECT transaction_id, $2, $6, $7, $8, amount, currency, amount, currency, $1, $9, $10, $11, $12
         FROM UNNEST($3::uuid[], $4::numeric[], $5::text[]) AS t(transaction_id, amount, currency)
         """,
         apply_id,
@@ -191,7 +194,7 @@ async def insert_applied_allocations(
         transfer_reason_id,
         source_account_id,
         source_description,
-        note, loan_id, loan_role,
+        note, loan_id, loan_role, source_sub_ledger_id,
     )
 
 
@@ -221,7 +224,7 @@ async def lock_apply(conn: asyncpg.Connection, *, apply_id: UUID, user_id: UUID)
 async def get_apply_source(conn: asyncpg.Connection, *, apply_id: UUID) -> dict:
     """A transfer apply's other side (ab-285): the same on all its rows."""
     row = await conn.fetchrow(
-        "SELECT source_account_id, source_description FROM allocations WHERE apply_id = $1 LIMIT 1", apply_id
+        "SELECT source_account_id, source_sub_ledger_id, source_description FROM allocations WHERE apply_id = $1 LIMIT 1", apply_id
     )
     return dict(row) if row else {"source_account_id": None, "source_description": None}
 
@@ -261,7 +264,8 @@ async def get_rule_rows(conn: asyncpg.Connection, *, user_id: UUID, rule_keys: l
     rows = await conn.fetch(
         """
         SELECT r.key_kind, r.key_value, r.provider, r.account_hash, r.direction, r.category_id,
-               r.transfer_reason_id, r.label, r.user_entered_paybill, r.times_used, r.avg_amount, r.last_used_at
+               r.transfer_reason_id, r.source_account_id, r.source_sub_ledger_id,
+               r.label, r.user_entered_paybill, r.times_used, r.avg_amount, r.last_used_at
         FROM user_category_rules r
         JOIN unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
              AS k(key_kind, key_value, provider, account_hash, direction)
@@ -342,8 +346,12 @@ async def restore_snapshot(conn: asyncpg.Connection, *, user_id: UUID, snapshot:
             """
             INSERT INTO user_category_rules
                 (user_id, key_kind, key_value, provider, account_hash, direction, category_id, label,
-                 user_entered_paybill, times_used, avg_amount, last_used_at, transfer_reason_id)
-            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+                 user_entered_paybill, times_used, avg_amount, last_used_at, transfer_reason_id,
+                 source_account_id, source_sub_ledger_id)
+            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                   (SELECT id FROM accounts WHERE id = $14 AND user_id = $1),
+                   (SELECT sl.id FROM sub_ledgers sl JOIN accounts a ON a.id = sl.account_id
+                    WHERE sl.id = $15 AND a.user_id = $1)
             WHERE EXISTS (SELECT 1 FROM categories c WHERE c.id = $7 AND c.user_id = $1)
                OR EXISTS (SELECT 1 FROM transfer_reasons t WHERE t.id = $13 AND t.user_id = $1)
             """,
@@ -351,7 +359,8 @@ async def restore_snapshot(conn: asyncpg.Connection, *, user_id: UUID, snapshot:
                 (user_id, r["key_kind"], r["key_value"], r["provider"], r["account_hash"], r["direction"],
                  _uuid(r.get("category_id")), r["label"], r["user_entered_paybill"], r["times_used"],
                  Decimal(r["avg_amount"]) if r["avg_amount"] is not None else None,
-                 datetime.fromisoformat(r["last_used_at"]), _uuid(r.get("transfer_reason_id")))
+                 datetime.fromisoformat(r["last_used_at"]), _uuid(r.get("transfer_reason_id")),
+                 _uuid(r.get("source_account_id")), _uuid(r.get("source_sub_ledger_id")))
                 for r in rules
             ],
         )
