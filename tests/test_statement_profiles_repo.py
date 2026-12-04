@@ -53,3 +53,48 @@ async def test_active_profiles_come_back_with_their_json_decoded():
     pool = Pool(rows=[{"id": uuid4(), "profile": json.dumps(VALID)}])
     rows = await list_active_profiles(pool)
     assert rows[0]["profile"]["date_format"] == "%d/%m/%Y"
+
+
+async def test_concurrent_restamps_preserve_layout_history_and_skip_stale_writers():
+    import asyncio
+    import os
+    import asyncpg
+    from app.repositories.statement_profiles import restamp_profile
+
+    dsn = os.environ.get("LOANS_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("Set LOANS_TEST_DATABASE_URL to a migrated test database")
+    async with asyncpg.create_pool(dsn, min_size=1, max_size=2) as pool:
+        institution = await pool.fetchval(
+            "INSERT INTO institutions(name, type) VALUES ($1, 'bank') RETURNING id", f"Test bank {uuid4()}"
+        )
+
+        async def create(fingerprint, status="active"):
+            return (await create_profile(pool, institution_id=institution, fingerprint=fingerprint,
+                                         profile=VALID, source="admin", status=status))["id"]
+
+        async def restamp(profile_id, old, new):
+            await restamp_profile(pool, profile_id=profile_id, previous_fingerprint=old, fingerprint=new)
+
+        try:
+            retired = await create("current", "retired")
+            first = await create("old-one")
+            second = await create("old-two")
+            await pool.execute("UPDATE statement_profiles SET usage_count=5 WHERE id=$1", second)
+            own = [r["id"] for r in await list_active_profiles(pool) if r["institution_id"] == institution]
+            assert own == [second, first]
+            await asyncio.gather(restamp(first, "old-one", "current"), restamp(second, "old-two", "current"))
+            await restamp(retired, "current", "unexpected")
+            current = await pool.fetch(
+                """SELECT id, version FROM statement_profiles
+                   WHERE institution_id=$1 AND fingerprint='current' ORDER BY version""", institution
+            )
+            assert [r["version"] for r in current] == [1, 2]
+            assert current[0]["id"] == retired
+            winner = current[1]["id"]
+            assert winner in (first, second)
+            await restamp(winner, "old-one" if winner == first else "old-two", "stale")
+            assert await pool.fetchval("SELECT fingerprint FROM statement_profiles WHERE id=$1", winner) == "current"
+        finally:
+            await pool.execute("DELETE FROM statement_profiles WHERE institution_id=$1", institution)
+            await pool.execute("DELETE FROM institutions WHERE id=$1", institution)

@@ -15,7 +15,7 @@ from app.parsers.base import ParsedTransaction
 from app.parsers.profiles.builtin import load_builtin_profiles
 from app.parsers.profiles.fingerprint import fingerprint_file
 from app.parsers.profiles.matching import is_loan_layout, match_profile
-from app.parsers.profiles.reader import read_best_grouping
+from app.parsers.profiles.reader import fits_layout_sample, read_best_grouping
 from app.parsers.profiles.schema import validate_profile
 from app.services.statement_layouts import requeue_waiting
 from app.repositories.statement_profiles import (
@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 @dataclass
 class ProfileRead:
     fingerprint: str | None = None
+    # Previous stored fingerprint for a successful fallback, used for a conditional update.
+    previous_fingerprint: str | None = None
     # Set only when the read passed its balance check.
     profile_id: UUID | None = None
     profile_version: int | None = None
@@ -62,10 +64,26 @@ def read_with_profiles(
     match = match_profile(fp, institution_id=institution_id, candidates=candidates)
     if match.wrong_institution is not None:
         result.wrong_institution = match.wrong_institution[1]
-    if match.profile is None:
+    if match.profile is not None:
+        return _read_into(result, content, match.profile, currency=currency)
+    if match.wrong_institution is not None:
         return result
 
-    return _read_into(result, content, match.profile, currency=currency)
+    for row in candidates:
+        if row["institution_id"] != institution_id or row["profile"].get("file_type", "pdf") != fp.file_type:
+            continue
+        try:
+            profile = validate_profile(row["profile"])
+            if not fits_layout_sample(content, profile, default_currency=currency):
+                continue
+        except Exception:
+            logger.debug("Layout %s did not fit the statement sample", row["id"], exc_info=True)
+            continue
+        attempt = _read_into(ProfileRead(fingerprint=result.fingerprint), content, row, currency=currency)
+        if attempt.transactions is not None:
+            attempt.previous_fingerprint = row["fingerprint"]
+            return attempt
+    return result
 
 
 def read_with_chosen_profile(content: bytes, *, row: dict, currency: str) -> ProfileRead:
@@ -132,8 +150,9 @@ async def ensure_builtin_profiles(pool) -> None:
                     continue
                 stored = await list_builtin_profiles(conn, institution_id=institution_id)
                 # ab-317: already stored - active, or retired by an admin
-                # (which must stay retired until an admin restores it).
-                if any(r["fingerprint"] == builtin.fingerprint and r["profile"] == clean for r in stored):
+                # (which must stay retired until an admin restores it). The
+                # worker can refresh its fingerprint without changing its layout.
+                if any(r["profile"] == clean for r in stored):
                     continue
                 loan_layout = is_loan_layout(clean)
                 current = [r for r in stored if r.get("status", "active") == "active"

@@ -220,7 +220,7 @@ def fingerprint_file(content: bytes, file_name: str) -> PageFingerprint | None:
         return fingerprint_pdf(content)
     if file_type in ("csv", "xlsx"):
         try:
-            return fingerprint_grid(load_grid(content, file_type)[:200], file_type)
+            return fingerprint_grid(load_grid(content, file_type, limit=200), file_type)
         except Exception:
             return None
     return None
