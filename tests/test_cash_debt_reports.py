@@ -144,3 +144,21 @@ async def test_explicit_split_on_previously_handled_cash_credit(loan_client):
         assert Decimal(response.json()["total_in"]) == 600
     summary, = (await client.get("/reports/accounts")).json()["items"]
     assert Decimal(summary["money_in"]) == 300
+
+
+async def test_new_repayment_posts_cash_and_loan_together(loan_client):
+    client, conn, _, loan, cash, _ = loan_client
+    today = await conn.fetchval("SELECT CURRENT_DATE")
+    body = {"repayment_for_loan_id": loan, "transactions": [{
+        "direction": "out", "account_id": str(cash), "txn_date": str(today), "amount": 375,
+        "description": "Manual instalment",
+    }]}
+    saved = await client.post("/transactions/batch", json=body)
+    assert saved.status_code == 201, saved.text
+    assert saved.json()["items"][0]["status"] == "reconciled"
+    allocation = await conn.fetchrow("SELECT loan_id, loan_role, amount FROM allocations WHERE transaction_id=$1",
+                                     saved.json()["items"][0]["id"])
+    assert (str(allocation["loan_id"]), allocation["loan_role"], allocation["amount"]) == (loan, "repayment", 375)
+    rejected = await client.post("/transactions/batch", json={**body, "repayment_for_loan_id": str(uuid4())})
+    assert rejected.status_code == 422
+    assert await conn.fetchval("SELECT COUNT(*) FROM transactions WHERE account_id=$1", cash) == 1
