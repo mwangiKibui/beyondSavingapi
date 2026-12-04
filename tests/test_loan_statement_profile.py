@@ -110,3 +110,12 @@ def test_same_lender_layout_reads_native_spreadsheet_cells_and_pdf_columns(kind)
     assert result.check.passed
     assert result.transactions[-1]["balance_owed"] == 6700
     assert result.transactions[-1]["interest"] == 100
+
+
+def test_default_loan_sign_preserves_saved_cash_layouts():
+    from app.parsers.profiles.builtin import load_builtin_profiles
+
+    cash = validate_profile(load_builtin_profiles()[0].profile)
+    assert "loan_positive_is" not in cash.model_dump(mode="json")
+    advance = validate_profile({**profile(), "loan_positive_is": "advance"})
+    assert validate_profile(advance.model_dump(mode="json")).loan_positive_is == "advance"

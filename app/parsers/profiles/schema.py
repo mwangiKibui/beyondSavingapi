@@ -188,7 +188,9 @@ class StatementProfile(_Strict):
     # With a signed amount column: whether a positive amount is money in.
     signed_amount_positive_is: Literal["in", "out"] = "in"
     # Normalize signed lender components: repayments reduce outstanding principal.
-    loan_positive_is: Literal["repayment", "advance"] = "repayment"
+    loan_positive_is: Literal["repayment", "advance"] = Field(
+        default="repayment", exclude_if=lambda value: value == "repayment"
+    )
     table: Table
     opening_balance: RowSource = Field(default_factory=RowSource)
     totals: TotalsSource = Field(default_factory=TotalsSource)
