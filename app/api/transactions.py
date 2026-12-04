@@ -39,7 +39,8 @@ from app.repositories.transactions import (
     lock_allocation_rows,
     update_allocation,
 )
-from app.repositories.transfer_reasons import get_transfer_reasons_by_ids
+from app.repositories.row_handling import get_or_create_transfer_reason
+from app.repositories.transfer_reasons import BETWEEN_MY_ACCOUNTS, get_transfer_reasons_by_ids
 from app.services.import_handling import HandlingRejected, change_handled_category, undo_handling
 from app.services.category_applies import ApplyGroup, apply_groups, edit_allocation
 from app.services.transaction_delete import delete_manual_transaction, restore_manual_transaction
@@ -255,7 +256,7 @@ async def get_transaction_endpoint(
 
 
 class AllocationCreateItem(LoanLink):
-    kind: Literal["borrowed"] | None = None
+    kind: Literal["borrowed", "transfer"] | None = None
     category_id: UUID | None = None
     # Transfer-shaped split (ab-134) - exactly one of category_id or
     # transfer_reason_id may be set (both null is the existing reconciled-
@@ -351,8 +352,16 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
         # still the existing reconciled-no-category case. When it's
         # transfer-shaped, its source is exactly one of a tracked account,
         # a tracked sub-ledger, or a free-text description, never several.
+        default_reason_id = None
         effective_source_descriptions: dict[int, str | None] = {}
         for index, item in enumerate(body.allocations, start=1):
+            if item.kind == "transfer":
+                if item.loan_role or item.loan_id or item.refund or item.category_id:
+                    raise AllocationRejected(422, "A funds transfer cannot also be a loan, refund or category split.")
+                if item.transfer_reason_id is None:
+                    if default_reason_id is None:
+                        default_reason_id = await get_or_create_transfer_reason(pool, user_id=user_id, name=BETWEEN_MY_ACCOUNTS)
+                    item.transfer_reason_id = default_reason_id
             if item.category_id is not None and item.transfer_reason_id is not None:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

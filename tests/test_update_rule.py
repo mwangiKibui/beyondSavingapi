@@ -287,3 +287,18 @@ def test_bulk_only_remembers_eligible_categories_from_mixed_directions(client, s
     assert len(response.json()["updated"]) == 3
     assert response.json()["remembered_count"] == 1
     assert setup["remember_preferred"].await_args.kwargs["choice_by_transaction"] == {income_tx: income_id}
+
+
+def test_omitted_transfer_reason_uses_the_users_default(client, transfer_setup, monkeypatch):
+    resolve = AsyncMock(return_value=REASON)
+    monkeypatch.setattr("app.api.transactions.get_or_create_transfer_reason", resolve, raising=False)
+    response = client.post(f"/transactions/{TRANSACTION_ID}/allocations", json={
+        "allocations": [{"kind": "transfer", "source_account_id": str(SOURCE_ACCOUNT), "amount": 1000}],
+        "update_rule": True,
+    })
+    assert response.status_code == 201, response.text
+    assert resolve.await_args.kwargs == {"user_id": transfer_setup["user_id"], "name": "Between my accounts"}
+    inserted = transfer_setup["insert_allocations"].await_args.kwargs
+    assert inserted["transfer_reason_ids"] == [REASON]
+    assert inserted["source_account_ids"] == [SOURCE_ACCOUNT]
+    assert response.json()["rule_remembered"] is True
