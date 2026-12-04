@@ -339,3 +339,11 @@ def test_an_mpesa_payment_never_pairs_with_a_non_spending_sub_ledger(role):
     assert plan_pairs([leg], [candidate]) == []
     spending = {**candidate, "sub_ledger_role": "spending"}
     assert plan_pairs([leg], [spending]) == [(leg, spending)]
+
+
+@pytest.mark.parametrize("description", ["Fuliza M-Pesa Maintenance Fee", "OD Loan Charge", "Fuliza access fee"])
+def test_fuliza_charge_gets_overdraft_expense_category(description):
+    handling = classify(MPESA, description)
+    assert handling is not None
+    assert handling.kind == "charge" and handling.category == "Overdraft charges"
+    assert classify(MPESA, description, direction="in") is None

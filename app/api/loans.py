@@ -43,8 +43,19 @@ class LoanListItem(BaseModel):
     next_repayment_date: date | None
 
 
+class OverdraftListItem(LoanListItem):
+    kind: Literal["overdraft"]
+    linked_account_name: str | None = None
+    drawn_month: Decimal = Decimal("0.00")
+    repaid_month: Decimal = Decimal("0.00")
+    charges_month: Decimal = Decimal("0.00")
+    drawn_year: Decimal = Decimal("0.00")
+    repaid_year: Decimal = Decimal("0.00")
+    charges_year: Decimal = Decimal("0.00")
+
+
 class LoanListResponse(BaseModel):
-    items: list[LoanListItem]
+    items: list[OverdraftListItem | LoanListItem]
 
 
 @router.get("/loans", response_model=LoanListResponse)
