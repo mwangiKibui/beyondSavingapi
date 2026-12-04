@@ -558,7 +558,7 @@ def build_preview_rows(
             if picked:
                 label = next((r["label"] for r in candidates if r["label"]), None)
                 suggestion = (
-                    _transfer(reasons_by_id[picked["transfer_reason_id"]], "your_rule")
+                    _private_transfer(reasons_by_id[picked["transfer_reason_id"]], picked, row)
                     if picked.get("transfer_reason_id") is not None
                     else _existing(by_id[picked["category_id"]], "your_rule")
                 )
@@ -719,6 +719,15 @@ def _transfer(reason: dict, source: str) -> dict:
     category_name carries the reason's name so the review can show it."""
     return {"kind": "transfer", "transfer_reason_id": reason["id"], "category_id": None,
             "category_name": reason["name"], "is_new_category": False, "source": source, "merchant_name": None}
+
+
+def _private_transfer(reason: dict, rule: dict, row: dict) -> dict:
+    suggestion = _transfer(reason, "your_rule")
+    if rule.get("other_account_id") and rule["other_account_id"] != row.get("account_id"):
+        suggestion.update(other_account_id=rule["other_account_id"], other_account_name=rule.get("other_account_name"))
+        if rule.get("other_sub_ledger_id"):
+            suggestion["other_sub_ledger_id"] = rule["other_sub_ledger_id"]
+    return suggestion
 
 
 def _transfer_named(name: str, reasons_by_name: dict, source: str) -> dict:

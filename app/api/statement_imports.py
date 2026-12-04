@@ -217,6 +217,8 @@ class PreviewSuggestion(BaseModel):
     # reason gets created on approval.
     kind: Literal["category", "transfer"] = "category"
     transfer_reason_id: UUID | None = None
+    other_account_id: UUID | None = None
+    other_sub_ledger_id: UUID | None = None
 
 
 class PreviewRow(BaseModel):

@@ -68,7 +68,7 @@ async def get_import_rows(
                pair.account_nickname AS paired_account_nickname,
                COALESCE(alloc.total, 0) AS allocated,
                alloc.category_id, alloc.loan_id, alloc.loan_role, alloc.transfer_reason_id, alloc.transfer_reason_name,
-               alloc.source_account_id, alloc.source_account_name, alloc.source_description, alloc.note,
+               alloc.source_account_id, alloc.source_sub_ledger_id, alloc.source_account_name, alloc.source_description, alloc.note,
                COALESCE(alloc.category_count, 0) AS category_count,
                COALESCE(alloc.has_uncategorised, false) AS has_uncategorised
         FROM transactions t
@@ -94,7 +94,8 @@ async def get_import_rows(
                         THEN MIN(al.apply_id::text)::uuid END AS apply_id,
                    bool_or(ca.import_id = $1 AND ca.undone_at IS NULL) AS applied_here,
                    -- ab-288: a transfer's other side, for "Funds transfer -> X".
-                   MIN(al.source_account_id::text)::uuid AS source_account_id,
+                   MIN(COALESCE(al.source_account_id, dest_sl.account_id)::text)::uuid AS source_account_id,
+                   MIN(al.source_sub_ledger_id::text)::uuid AS source_sub_ledger_id,
                    MIN(sa.nickname) AS source_account_name,
                    MIN(al.source_description) AS source_description,
                    -- ab-288: the user's own words for the row.
@@ -102,7 +103,8 @@ async def get_import_rows(
             FROM allocations al
             LEFT JOIN category_applies ca ON ca.id = al.apply_id
             LEFT JOIN transfer_reasons tr ON tr.id = al.transfer_reason_id
-            LEFT JOIN accounts sa ON sa.id = al.source_account_id
+            LEFT JOIN sub_ledgers dest_sl ON dest_sl.id = al.source_sub_ledger_id
+            LEFT JOIN accounts sa ON sa.id = COALESCE(al.source_account_id, dest_sl.account_id)
             WHERE al.transaction_id = t.id
         ) alloc ON true
         JOIN accounts acct ON acct.id = t.account_id
@@ -145,8 +147,13 @@ async def get_user_rules(pool: asyncpg.Pool, *, user_id: UUID, pairs: list[tuple
     rows = await pool.fetch(
         """
         SELECT r.key_kind, r.key_value, r.provider, r.account_hash, r.direction, r.category_id,
-               r.transfer_reason_id, r.label, r.user_entered_paybill, r.times_used, r.avg_amount
+               r.transfer_reason_id, r.label, r.user_entered_paybill, r.times_used, r.avg_amount,
+               dest.id AS other_account_id, dest.nickname AS other_account_name,
+               CASE WHEN dest.id IS NOT NULL THEN sl.id END AS other_sub_ledger_id
         FROM user_category_rules r
+        LEFT JOIN sub_ledgers sl ON sl.id = r.source_sub_ledger_id
+        LEFT JOIN accounts dest ON dest.id = COALESCE(r.source_account_id, sl.account_id)
+                               AND dest.user_id = r.user_id AND dest.is_active
         JOIN unnest($2::text[], $3::text[]) AS k(key_kind, key_value)
           ON k.key_kind = r.key_kind AND k.key_value = r.key_value
         WHERE r.user_id = $1
@@ -417,7 +424,7 @@ async def get_rows_for_rule_update(pool: asyncpg.Pool, *, transaction_ids: list[
         SELECT t.id, t.description, t.direction, t.amount, a.provider
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
-        WHERE t.id = ANY($1::uuid[]) AND a.user_id = $2
+        WHERE t.id = ANY($1::uuid[]) AND a.user_id = $2 AND t.import_id IS NOT NULL
         """,
         transaction_ids,
         user_id,
@@ -443,9 +450,11 @@ async def set_preferred_rules(pool: asyncpg.Pool, *, user_id: UUID, preferences:
         )
         INSERT INTO user_category_rules AS r
             (user_id, key_kind, key_value, provider, account_hash, direction, category_id, transfer_reason_id,
-             times_used, avg_amount, last_used_at)
-        SELECT $1, $2, $3, $4, $5, $6, $7, $9, others.top + 1, round($8::numeric, 2), now() FROM others
+             source_account_id, source_sub_ledger_id, times_used, avg_amount, last_used_at)
+        SELECT $1, $2, $3, $4, $5, $6, $7, $9, $10, $11, others.top + 1, round($8::numeric, 2), now() FROM others
         ON CONFLICT ON CONSTRAINT user_category_rules_one_row_per_category DO UPDATE SET
+            source_account_id = EXCLUDED.source_account_id,
+            source_sub_ledger_id = EXCLUDED.source_sub_ledger_id,
             times_used = GREATEST(r.times_used + 1,
                                   (SELECT top FROM others) + 1),
             avg_amount = round((COALESCE(r.avg_amount, $8::numeric) * r.times_used + $8::numeric)
@@ -455,7 +464,8 @@ async def set_preferred_rules(pool: asyncpg.Pool, *, user_id: UUID, preferences:
         """,
         [
             (user_id, p["key_kind"], p["key_value"], p["provider"], p["account_hash"], p["direction"],
-             p.get("category_id"), p["amount"], p.get("transfer_reason_id"))
+             p.get("category_id"), p["amount"], p.get("transfer_reason_id"),
+             p.get("source_account_id"), p.get("source_sub_ledger_id"))
             for p in preferences
         ],
     )
@@ -472,9 +482,11 @@ async def learn_rules(pool: asyncpg.Pool, *, user_id: UUID, preferences: list[di
         """
         INSERT INTO user_category_rules AS r
             (user_id, key_kind, key_value, provider, account_hash, direction, category_id, transfer_reason_id,
-             times_used, avg_amount, last_used_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $9, 1, round($8::numeric, 2), now())
+             source_account_id, source_sub_ledger_id, times_used, avg_amount, last_used_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $9, $10, $11, 1, round($8::numeric, 2), now())
         ON CONFLICT ON CONSTRAINT user_category_rules_one_row_per_category DO UPDATE SET
+            source_account_id = EXCLUDED.source_account_id,
+            source_sub_ledger_id = EXCLUDED.source_sub_ledger_id,
             times_used = r.times_used + 1,
             avg_amount = round((COALESCE(r.avg_amount, $8::numeric) * r.times_used + $8::numeric)
                                / (r.times_used + 1), 2),
@@ -483,7 +495,8 @@ async def learn_rules(pool: asyncpg.Pool, *, user_id: UUID, preferences: list[di
         """,
         [
             (user_id, p["key_kind"], p["key_value"], p["provider"], p["account_hash"], p["direction"],
-             p.get("category_id"), p["amount"], p.get("transfer_reason_id"))
+             p.get("category_id"), p["amount"], p.get("transfer_reason_id"),
+             p.get("source_account_id"), p.get("source_sub_ledger_id"))
             for p in preferences
         ],
     )

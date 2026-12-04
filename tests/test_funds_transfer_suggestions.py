@@ -82,7 +82,12 @@ def test_a_remembered_transfer_is_suggested_as_your_rule():
             "direction": "in", "category_id": None, "transfer_reason_id": FAMILY_IN["id"], "label": None,
             "user_entered_paybill": None, "times_used": 2, "avg_amount": None}
 
+    rule.update(other_account_id=SAVINGS_ACCOUNT, other_account_name="Holiday")
     s = suggest(r, rules=[rule], provider="M-Pesa")
+    assert s["other_account_id"] == SAVINGS_ACCOUNT
+    assert s["other_account_name"] == "Holiday"
+    same_account = suggest({**r, "account_id": SAVINGS_ACCOUNT}, rules=[rule], provider="M-Pesa")
+    assert same_account.get("other_account_id") is None
     assert (s["kind"], s["source"], s["transfer_reason_id"], s["category_name"]) == (
         "transfer", "your_rule", FAMILY_IN["id"], "From family")
 
