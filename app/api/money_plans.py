@@ -30,13 +30,13 @@ Period = Literal["daily", "weekly", "monthly", "annual", "custom"]
 PlanStatus = Literal["draft", "converted", "archived"]
 
 
-def _clean_plan_name(value: str | None) -> str | None:
+def _clean_optional_text(value: str | None) -> str | None:
     if value is None:
         return None
     return value.strip() or None
 
 
-PlanName = Annotated[str | None, AfterValidator(_clean_plan_name)]
+PlanName = Annotated[str | None, AfterValidator(_clean_optional_text)]
 CurrencyCode = Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, pattern=r"^[A-Za-z]{3}$")]
 
 
@@ -113,7 +113,16 @@ EntryLabel = Annotated[str, AfterValidator(_entry_label)]
 EntryAmount = Annotated[Decimal, Field(ge=0, max_digits=18, decimal_places=2)]
 
 
-class CreateMoneyPlanEntryRequest(BaseModel):
+class EntryDetails(BaseModel):
+    institution_id: UUID | None = None
+    institution_other: Annotated[str | None, AfterValidator(_clean_optional_text)] = None
+    product_name: Annotated[str | None, AfterValidator(_clean_optional_text)] = None
+    account_id: UUID | None = None
+    loan_outstanding: EntryAmount | None = None
+    loan_end_date: date | None = None
+
+
+class CreateMoneyPlanEntryRequest(EntryDetails):
     kind: EntryKind
     entry_type: EntryType = "general"
     label: EntryLabel
@@ -129,7 +138,7 @@ class CreateMoneyPlanEntryRequest(BaseModel):
         return self
 
 
-class UpdateMoneyPlanEntryRequest(BaseModel):
+class UpdateMoneyPlanEntryRequest(EntryDetails):
     model_config = ConfigDict(extra="forbid")
     kind: EntryKind | None = None
     entry_type: EntryType | None = None
@@ -149,7 +158,7 @@ class UpdateMoneyPlanEntryRequest(BaseModel):
         return self
 
 
-class MoneyPlanEntryResponse(BaseModel):
+class MoneyPlanEntryResponse(EntryDetails):
     id: UUID
     plan_id: UUID
     kind: str
@@ -164,8 +173,13 @@ class MoneyPlanEntryResponse(BaseModel):
     updated_at: datetime
 
 
+class MoneyPlanEntryDetail(MoneyPlanEntryResponse):
+    institution_name: str | None = None
+    account_name: str | None = None
+
+
 class MoneyPlanDetailResponse(MoneyPlanListItem):
-    entries: list[MoneyPlanEntryResponse]
+    entries: list[MoneyPlanEntryDetail]
 
 
 class MoneyPlanListResponse(BaseModel):
@@ -305,12 +319,26 @@ async def add_money_plan_entry_endpoint(
         raise HTTPException(status_code=404, detail="Money plan not found")
     if entry == "not_draft":
         raise HTTPException(status_code=409, detail="Only draft plans can have entries added")
-    if entry == "invalid_category":
-        raise HTTPException(status_code=422, detail="Choose one of your categories matching the entry's kind")
+    _check_entry_fields(entry)
     return entry
 
 
 _ENTRY_URL = "/money-plans/{plan_id}/entries/{entry_id}"
+
+
+_ENTRY_ERRORS = {
+    "invalid_category": "Choose one of your categories matching the entry's kind",
+    "invalid_entry_type": "Income entries must have entry_type general",
+    "invalid_details": "These details do not apply to this entry type",
+    "conflicting_institution": "Choose a listed institution or enter an unlisted name",
+    "invalid_institution": "Choose an active institution for this entry type",
+    "invalid_account": "Choose one of your active accounts",
+}
+
+
+def _check_entry_fields(outcome: dict | str) -> None:
+    if isinstance(outcome, str) and outcome in _ENTRY_ERRORS:
+        raise HTTPException(status_code=422, detail=_ENTRY_ERRORS[outcome])
 
 
 def _check_entry_target(outcome: dict | str) -> None:
@@ -337,10 +365,7 @@ async def update_money_plan_entry_endpoint(
         logger.exception("Unexpected error updating entry %s in money plan %s", entry_id, plan_id)
         raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
     _check_entry_target(entry)
-    if entry == "invalid_category":
-        raise HTTPException(status_code=422, detail="Choose one of your categories matching the entry's kind")
-    if entry == "invalid_entry_type":
-        raise HTTPException(status_code=422, detail="Income entries must have entry_type general")
+    _check_entry_fields(entry)
     return entry
 
 

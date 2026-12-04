@@ -38,7 +38,7 @@ class ProviderListResponse(BaseModel):
 @router.get("", response_model=ProviderListResponse)
 async def list_providers_endpoint(
     account_type: AccountType | None = Query(default=None),
-    purpose: Literal["account", "loan"] = Query(default="account"),
+    purpose: Literal["account", "loan", "saving"] = Query(default="account"),
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
 ) -> dict:
@@ -57,4 +57,6 @@ async def list_providers_endpoint(
     # link any active directory institution, including a digital lender.
     if purpose == "account":
         items = [i for i in items if i["type"] in AccountType.__args__]
+    elif purpose == "saving":
+        items = [i for i in items if i["type"] != "digital_lender"]
     return {"items": items}
