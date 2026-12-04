@@ -129,7 +129,7 @@ def test_without_saved_progress_the_step_comes_from_the_import(client, fake_user
     patch_repo(monkeypatch, imp=imp)
     body = client.get(url()).json()
     parsed = status == "parsed"
-    assert body == {"step": step, "draft": {"rows": {}, "labels": {}, "paybills": {}},
+    assert body == {"loan_sections": [], "step": step, "draft": {"rows": {}, "labels": {}, "paybills": {}},
                     "reviewed_count": 0, "total_count": 0, "updated_at": None, "error_detail": None,
                     "added_count": 3 if parsed else None, "already_count": 0 if parsed else None,
                     "already_recorded_by": None, "account_id": str(imp["account_id"]), "sub_ledger_id": None,
@@ -471,3 +471,13 @@ def test_ab338_no_ai_lookup_is_reported_before_the_upload_is_parsed(client, fake
     body = client.get(url()).json()
     assert body["ai_lookup"] is None
     status.assert_not_awaited()
+
+
+def test_parsed_mentor_import_includes_untracked_loan_sections(client, fake_user, fake_pool, monkeypatch):
+    section = {"sub_ledger_id": str(uuid4()), "name": "Instant Loan", "lender": "Mentor Sacco",
+               "currency": "KES", "balance": "4500.00", "balance_date": "2026-11-02"}
+    patch_repo(monkeypatch, imp={**import_row(), "provider": "Mentor Sacco"})
+    detected = AsyncMock(return_value=[section])
+    monkeypatch.setattr(f"{API}.get_untracked_loan_sections", detected, raising=False)
+    assert client.get(url()).json()["loan_sections"] == [section]
+    assert detected.await_args.kwargs == {"import_id": IMPORT_ID, "user_id": fake_user}

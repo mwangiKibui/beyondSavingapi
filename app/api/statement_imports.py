@@ -2,6 +2,7 @@ import logging
 import re
 from collections import Counter
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -17,6 +18,7 @@ from app.core.queues import PARSE_JOBS_QUEUE
 from app.core.redis import get_redis
 from app.core.security import get_current_user_id
 from app.core.storage import get_storage_client
+from app.parsers import MENTOR_SACCO
 from app.repositories.accounts import get_account
 from app.repositories.category_suggestions import (
     get_import_for_preview,
@@ -34,6 +36,7 @@ from app.repositories.statement_imports import (
     ImportStillProcessing,
     soft_delete_import,
     get_import_overlap,
+    get_untracked_loan_sections,
     list_statement_imports,
     set_import_allocated,
     accept_handled_rows,
@@ -940,7 +943,17 @@ async def confirm_statement_import_endpoint(
 ProgressStep = Literal["processing", "layout", "awaiting_support", "allocation", "review", "failed", "done"]
 
 
+class DetectedLoanSection(BaseModel):
+    sub_ledger_id: UUID
+    name: str
+    lender: str
+    currency: str
+    balance: Decimal | None
+    balance_date: date | None
+
+
 class ProgressResponse(BaseModel):
+    loan_sections: list[DetectedLoanSection] = Field(default_factory=list)
     step: ProgressStep
     draft: Draft
     reviewed_count: int
@@ -1024,6 +1037,9 @@ async def get_import_progress_endpoint(
     _require_pool(pool)
     try:
         statement_import = await _owned_import(pool, import_id=import_id, user_id=user_id)
+        loan_sections = []
+        if statement_import["status"] == "parsed" and statement_import["provider"] == MENTOR_SACCO:
+            loan_sections = await get_untracked_loan_sections(pool, import_id=import_id, user_id=user_id)
         saved = await get_progress(pool, import_id=import_id)
         overlap = (
             await get_import_overlap(pool, import_id=import_id) if statement_import["status"] == "parsed" else None
@@ -1038,6 +1054,7 @@ async def get_import_progress_endpoint(
     lookup = await lookup_status(import_id) if statement_import["status"] == "parsed" else None
     counts = {
         **_destination(statement_import),
+        "loan_sections": loan_sections,
         "ai_lookup": lookup["state"] if lookup else None,
         "ai_lookup_payees": lookup["payees"] if lookup else None,
         "added_count": overlap["added_count"] if overlap else None,

@@ -351,3 +351,55 @@ async def test_lender_columns_survive_import_and_reconcile_same_day_payments(loa
     assert summary["balance"] == 6000
     detail = await get_loan_activity(conn, user_id=owner, loan_id=loan, limit=20, offset=0)
     assert detail["total"] == 5 and detail["interest_paid"] == 325
+
+
+async def test_import_only_offers_selected_untracked_loan_sections(loan_db):
+    from app.repositories.statement_imports import get_untracked_loan_sections
+
+    conn = loan_db
+    user = await conn.fetchval(
+        """INSERT INTO users (email, first_name, last_name, password_hash)
+           VALUES ($1, 'Test', 'Member', 'unused') RETURNING id""", f"member-{uuid4()}@example.com",
+    )
+    account = await conn.fetchval(
+        """INSERT INTO accounts (user_id, nickname, account_type, provider, account_number)
+           VALUES ($1, 'Member', 'sacco', 'Mentor Sacco', '12345678') RETURNING id""", user,
+    )
+    statement = await conn.fetchval(
+        """INSERT INTO statement_imports (account_id, file_name, storage_key, status, row_count)
+           VALUES ($1, 'member.pdf', 'sample', 'parsed', 1) RETURNING id""", account,
+    )
+    for name, role, selected in [("Savings", "spending", True), ("Unselected loan", "loan", False),
+                                 ("Instant Loan", "loan", True)]:
+        section = await conn.fetchval(
+            """INSERT INTO sub_ledgers (account_id, name, balance_treatment, role)
+               VALUES ($1, $2, 'deduction', $3) RETURNING id""", account, name, role,
+        )
+        if selected:
+            await conn.execute("INSERT INTO statement_import_sub_ledgers (import_id, sub_ledger_id) VALUES ($1,$2)",
+                               statement, section)
+
+    async def balance_row(balance):
+        await conn.execute(
+            """INSERT INTO transactions (import_id, account_id, sub_ledger_id, source, txn_date, amount, direction,
+                                         currency, balance_after)
+               VALUES ($1, $2, $3, 'statement', CURRENT_DATE, 500, 'out', 'KES', $4)""",
+            statement, account, section, balance,
+        )
+
+    async def sections():
+        return await get_untracked_loan_sections(conn, import_id=statement, user_id=user)
+
+    await balance_row(4500)
+    rows = await sections()
+    assert [(r["sub_ledger_id"], r["name"], r["balance"]) for r in rows] == [(section, "Instant Loan", 4500)]
+    assert await get_untracked_loan_sections(conn, import_id=statement, user_id=uuid4()) == []
+    await conn.execute("UPDATE statement_imports SET row_count = 2 WHERE id = $1", statement)
+    assert (await sections())[0]["balance"] is None  # missing (deduplicated) row
+    await balance_row(4000)
+    assert (await sections())[0]["balance"] is None  # two different balances on the last day
+    await conn.execute(
+        """INSERT INTO loans_all (user_id, kind, lender_other, linked_sub_ledger_id, amount)
+           VALUES ($1, 'loan', 'Mentor Sacco', $2, 5000)""", user, section,
+    )
+    assert await sections() == []
