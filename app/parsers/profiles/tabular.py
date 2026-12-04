@@ -7,6 +7,7 @@ data_only=True - cached values only, formulas are never evaluated.
 
 import csv
 import io
+from itertools import islice
 from datetime import date, datetime
 
 from app.parsers.base import StatementParseError
@@ -27,7 +28,7 @@ def _delimiter(text: str) -> str:
     """The candidate that splits the most of the first lines into the same
     number (>1) of fields - robust to comma decimals in ;-separated files,
     where csv.Sniffer guesses wrong."""
-    sample = [line for line in text.splitlines()[:60] if line.strip()]
+    sample = [line for line in islice(io.StringIO(text), 60) if line.strip()]
     best, best_score = ",", (0, 0)
     for candidate in (",", ";", "\t", "|"):
         counts = [len(r) for r in csv.reader(sample, delimiter=candidate)]
@@ -41,21 +42,21 @@ def _delimiter(text: str) -> str:
     return best
 
 
-def _load_csv(content: bytes) -> list[list]:
+def _load_csv(content: bytes, limit: int | None) -> list[list]:
     try:
         text = decode_csv(content)
     except UnreadableStatementFile:
         raise StatementParseError("This CSV file couldn't be read") from None
     delimiter = _delimiter(text)
     grid = []
-    for row in csv.reader(io.StringIO(text), delimiter=delimiter):
+    for row in islice(csv.reader(io.StringIO(text), delimiter=delimiter), limit):
         if len(grid) >= MAX_ROWS:
             raise _too_many()
         grid.append([cell.strip() for cell in row[:MAX_COLS]])
     return grid
 
 
-def _load_xlsx(content: bytes, sheet: int) -> list[list]:
+def _load_xlsx(content: bytes, sheet: int, limit: int | None) -> list[list]:
     from openpyxl import load_workbook
 
     try:
@@ -66,7 +67,7 @@ def _load_xlsx(content: bytes, sheet: int) -> list[list]:
         if sheet >= len(wb.worksheets):
             raise StatementParseError("This Excel file doesn't have the sheet this layout reads")
         grid = []
-        for row in wb.worksheets[sheet].iter_rows(values_only=True, max_col=MAX_COLS):
+        for row in islice(wb.worksheets[sheet].iter_rows(values_only=True, max_col=MAX_COLS), limit):
             if len(grid) >= MAX_ROWS:
                 raise _too_many()
             grid.append([v.strip() if isinstance(v, str) else v for v in row])
@@ -75,11 +76,11 @@ def _load_xlsx(content: bytes, sheet: int) -> list[list]:
         wb.close()
 
 
-def load_grid(content: bytes, file_type: str, *, sheet: int = 0) -> list[list]:
+def load_grid(content: bytes, file_type: str, *, sheet: int = 0, limit: int | None = None) -> list[list]:
     if file_type == "csv":
-        return _load_csv(content)
+        return _load_csv(content, limit)
     if file_type == "xlsx":
-        return _load_xlsx(content, sheet)
+        return _load_xlsx(content, sheet, limit)
     raise StatementParseError(f"Not a spreadsheet: {file_type}")
 
 

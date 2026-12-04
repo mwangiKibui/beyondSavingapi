@@ -29,6 +29,7 @@ from app.repositories.statement_profiles import (
     list_active_profiles,
     record_check_failed,
     record_check_passed,
+    restamp_profile,
 )
 from app.repositories.transactions import insert_transactions
 from app.services.ai_categories import begin_lookup, cancel_lookup, queue_lookup
@@ -380,6 +381,13 @@ async def process_job(pool: asyncpg.Pool, import_id: str) -> None:
                     await record_check_passed(pool, profile_id=attempt.profile_id)
                 except Exception:
                     logger.error("Recording a successful layout check failed for %s", import_id, exc_info=True)
+                if attempt.previous_fingerprint:
+                    try:
+                        await restamp_profile(pool, profile_id=attempt.profile_id,
+                                              previous_fingerprint=attempt.previous_fingerprint,
+                                              fingerprint=attempt.fingerprint)
+                    except Exception:
+                        logger.error("Updating the fingerprint for layout %s failed", attempt.profile_id, exc_info=True)
                 if was_waiting or (is_loan_ledger and chosen and chosen.get("source") == "admin"):
                     await _tell_uploader(pool, record)
                 logger.info(

@@ -24,6 +24,7 @@ _ACTIVE = """
     FROM statement_profiles sp
     JOIN institutions i ON i.id = sp.institution_id
     WHERE sp.status = 'active' AND i.retired_at IS NULL
+    ORDER BY sp.last_check_passed_at DESC NULLS LAST, sp.usage_count DESC, sp.version DESC, sp.id
 """
 
 
@@ -96,6 +97,30 @@ async def record_check_passed(pool: asyncpg.Pool, *, profile_id: UUID) -> None:
         """,
         profile_id,
     )
+
+
+async def restamp_profile(pool, *, profile_id: UUID, previous_fingerprint: str, fingerprint: str) -> None:
+    """Reindex a verified layout. A concurrent reader or admin change wins.
+    Keep any history at the destination and allocate a free version there."""
+    async with pool.acquire() as conn, conn.transaction():
+        # Serialize workers that discovered the same new fingerprint.
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 332))", fingerprint)
+        await conn.execute(
+            """
+            UPDATE statement_profiles sp
+            SET fingerprint = $3, updated_at = now(), version = GREATEST(sp.version, (
+                SELECT COALESCE(MAX(other.version), 0) + 1 FROM statement_profiles other
+                WHERE other.institution_id = sp.institution_id AND other.fingerprint = $3
+            ))
+            WHERE sp.id = $1 AND sp.status = 'active' AND sp.fingerprint = $2
+              AND NOT EXISTS (
+                SELECT 1 FROM statement_profiles other
+                WHERE other.institution_id = sp.institution_id AND other.fingerprint = $3 AND other.status = 'active'
+                  AND (other.profile @> '{"table":{"columns":[{"role":"balance_owed"}]}}') =
+                      (sp.profile @> '{"table":{"columns":[{"role":"balance_owed"}]}}')
+              )
+            """, profile_id, previous_fingerprint, fingerprint,
+        )
 
 
 async def record_check_failed(pool: asyncpg.Pool, *, profile_id: UUID) -> None:

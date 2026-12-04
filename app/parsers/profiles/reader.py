@@ -37,7 +37,7 @@ from app.parsers.base import (
     totals_failures,
 )
 from app.parsers.profiles.layout import MONEY_TOKEN, Line, lines_from_words
-from app.parsers.profiles.schema import StatementProfile
+from app.parsers.profiles.schema import RowSource, StatementProfile
 from app.parsers.profiles.tabular import cell_text, find_header_row, load_grid
 from app.parsers.profiles.text import normalise
 
@@ -565,16 +565,16 @@ class _Page:
     height: float = 0.0
 
 
-_PAGE_CACHE: "OrderedDict[str, list[_Page]]" = OrderedDict()
+_PAGE_CACHE: "OrderedDict[tuple[str, int | None], list[_Page]]" = OrderedDict()
 _PAGE_CACHE_SIZE = 4
 _PAGE_CACHE_LOCK = threading.Lock()
 
 
-def _pdf_pages(content: bytes) -> list[_Page]:
+def _pdf_pages(content: bytes, *, limit: int | None = None) -> list[_Page]:
     """Every page's words and rules. Kept for the last few files, because
     one upload is read many times: each layout, row grouping and AI answer
     tried is a read of the same file, and extraction is the slow part."""
-    key = hashlib.sha256(content).hexdigest()
+    key = (hashlib.sha256(content).hexdigest(), limit)
     with _PAGE_CACHE_LOCK:
         if key in _PAGE_CACHE:
             _PAGE_CACHE.move_to_end(key)
@@ -598,7 +598,7 @@ def _pdf_pages(content: bytes) -> list[_Page]:
                     for w in page.extract_words(keep_blank_chars=False, use_text_flow=False)
                 ],
             )
-            for page in pdf.pages
+            for page in pdf.pages[:limit]
         ]
     with _PAGE_CACHE_LOCK:
         _PAGE_CACHE[key] = pages
@@ -725,10 +725,10 @@ def repeated_tail_rows(transactions: list) -> list[int]:
     return sorted(i for rows in tails.values() if len(rows) >= _TAIL_MIN_ROWS for i in rows)
 
 
-def _collect_pdf(content: bytes, profile: StatementProfile) -> _Collected:
+def _collect_pdf(content: bytes, profile: StatementProfile, *, page_limit: int | None = None) -> _Collected:
     state = _Collected()
     bounds = None
-    pages = _pdf_pages(content)
+    pages = _pdf_pages(content, limit=page_limit)
     furniture = _page_furniture(pages, profile)
     for page_no, page in enumerate(pages):
         if state.ended:
@@ -773,11 +773,11 @@ def _collect_pdf(content: bytes, profile: StatementProfile) -> _Collected:
     return state
 
 
-def _collect_spreadsheet(content: bytes, profile: StatementProfile) -> _Collected:
+def _collect_spreadsheet(content: bytes, profile: StatementProfile, *, row_limit: int | None = None) -> _Collected:
     """ab-319: CSV / XLSX. The heading row is the first whose cells hold
     every column heading; each row below is one line of the table."""
     state = _Collected()
-    grid = load_grid(content, profile.file_type, sheet=profile.table.sheet)
+    grid = load_grid(content, profile.file_type, sheet=profile.table.sheet, limit=row_limit)
     found = find_header_row(grid, profile)
     if found is None:
         raise StatementParseError("The statement's table headings weren't found for this layout")
@@ -824,6 +824,33 @@ def read_statement(content: bytes, profile: StatementProfile, *, default_currenc
         state = _collect_pdf(content, profile)
     else:
         state = _collect_spreadsheet(content, profile)
+    return _read_collected(state, profile, default_currency)
+
+
+def fits_layout_sample(content: bytes, profile: StatementProfile, *, default_currency: str) -> bool:
+    """Screen a candidate on two PDF pages or 200 spreadsheet rows. Whole-file
+    totals (including unlisted charges) can only be proven by the final read."""
+    if profile.file_type == "pdf":
+        state = _collect_pdf(content, profile, page_limit=2)
+    else:
+        state = _collect_spreadsheet(content, profile, row_limit=200)
+    if profile.amounts_from == "balance_change":
+        return any(_amount(row.cells.get("balance", ""), profile) is not None for row in state.rows)
+    if profile.balance_check == "totals" or profile.unlisted_charges or not any(
+        col.role in ("balance", "balance_owed") for col in profile.table.columns
+    ):
+        return any(_to_transaction(row, profile, default_currency) is not None for row in state.rows)
+
+    # Anchor at the first sample row, which can sit mid-statement for a
+    # newest-first layout. The full read checks the actual opening balance.
+    state.opening = None
+    sampled = profile.model_copy(update={"opening_balance": RowSource()})
+    checked = _read_collected(state, sampled, default_currency).check
+    # The full reader tries alternative groupings for description failures.
+    return checked.passed or checked.kind == "descriptions"
+
+
+def _read_collected(state: _Collected, profile: StatementProfile, default_currency: str) -> ReadResult:
     rows, opening, totals = state.rows, state.opening, state.totals
     currency = state.currency or profile.currency or default_currency
     balance_change = profile.amounts_from == "balance_change"

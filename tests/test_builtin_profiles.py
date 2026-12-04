@@ -124,3 +124,10 @@ async def test_installing_a_shipped_layout_wakes_waiting_uploads(repo, monkeypat
     pool = Pool()
     await svc.ensure_builtin_profiles(pool)
     requeue.assert_awaited_once_with(pool, institution_id=repo["institution"].return_value, is_loan_ledger=False)
+
+
+async def test_a_restamped_builtin_is_left_alone_after_restart(repo):
+    repo["builtin"].return_value = [{"id": uuid4(), "fingerprint": '{"v":2}', "profile": CLEAN}]
+    await svc.ensure_builtin_profiles(Pool())
+    repo["create"].assert_not_awaited()
+    repo["retire"].assert_not_awaited()

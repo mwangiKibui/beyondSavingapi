@@ -468,3 +468,40 @@ async def test_cash_upload_skips_lender_layout_even_when_it_has_the_same_fingerp
     await process_job(pool, str(job.import_id))
     assert read.call_args.kwargs["candidates"] == [cash_layout]
     assert job.parsed.call_args.kwargs["profile_id"] == cash_layout["id"]
+
+
+async def test_a_fallback_win_restamps_and_the_next_upload_matches_directly(pool, job, monkeypatch):
+    c = candidate()
+    current_fingerprint = c["fingerprint"]
+    c["fingerprint"] = '{"v":0}'
+    job.profiles.return_value = [c]
+
+    async def restamp(pool, *, profile_id, previous_fingerprint, fingerprint):
+        assert profile_id == c["id"] and previous_fingerprint == c["fingerprint"]
+        assert fingerprint == current_fingerprint
+        c["fingerprint"] = fingerprint
+
+    update = AsyncMock(side_effect=restamp)
+    monkeypatch.setattr("app.worker.restamp_profile", update)
+    await process_job(pool, str(job.import_id))
+    await process_job(pool, str(uuid4()))
+    assert job.insert.await_count == 2
+    update.assert_awaited_once()
+
+
+@pytest.mark.parametrize("file_type", ["csv", "xlsx"])
+async def test_old_spreadsheet_layout_is_verified_before_restamping(pool, job, monkeypatch, file_type):
+    from tests.statement_sheets import HEADER, csv_bytes, rows, xlsx_bytes
+
+    _, layout = _sheet_candidate()
+    layout["profile"]["file_type"] = file_type
+    layout["fingerprint"] = '{"v":0}'
+    job.profiles.return_value = [layout]
+    job.content = (csv_bytes if file_type == "csv" else xlsx_bytes)([HEADER, *rows(5)])
+    job.record["file_name"] = "export." + file_type
+    update = AsyncMock()
+    monkeypatch.setattr("app.worker.restamp_profile", update)
+    await process_job(pool, str(job.import_id))
+    assert len(job.insert.call_args.kwargs["transactions"]) == 5
+    assert update.await_args.kwargs["profile_id"] == layout["id"]
+    assert update.await_args.kwargs["fingerprint"] == job.fingerprint.await_args.kwargs["fingerprint"]
