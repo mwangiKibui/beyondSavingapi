@@ -1,17 +1,23 @@
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, field_validator, model_validator
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.security import get_current_user_id
-from app.repositories.money_plans import create_money_plan, delete_draft_money_plan, list_money_plans
+from app.repositories.money_plans import (
+    add_money_plan_entry,
+    create_money_plan,
+    delete_draft_money_plan,
+    get_money_plan,
+    list_money_plans,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +74,49 @@ class MoneyPlanSummary(BaseModel):
 class MoneyPlanListItem(MoneyPlanResponse):
     entry_count: int
     summary: MoneyPlanSummary
+
+
+class CreateMoneyPlanEntryRequest(BaseModel):
+    kind: Literal["income", "expense"]
+    entry_type: Literal["general", "saving", "loan_repayment"] = "general"
+    label: str
+    amount: Decimal = Field(ge=0, max_digits=18, decimal_places=2)
+    category_id: UUID | None = None
+    expected_date: date | None = None
+    note: str | None = None
+
+    @field_validator("label")
+    @classmethod
+    def require_label(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Enter a label for this plan entry")
+        return value
+
+    @model_validator(mode="after")
+    def check_entry_type(self) -> "CreateMoneyPlanEntryRequest":
+        if self.kind == "income" and self.entry_type != "general":
+            raise ValueError("Income entries must have entry_type general")
+        return self
+
+
+class MoneyPlanEntryResponse(BaseModel):
+    id: UUID
+    plan_id: UUID
+    kind: str
+    entry_type: str
+    label: str
+    amount: Decimal
+    category_id: UUID | None
+    expected_date: date | None
+    note: str | None
+    sort_order: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class MoneyPlanDetailResponse(MoneyPlanListItem):
+    entries: list[MoneyPlanEntryResponse]
 
 
 class MoneyPlanListResponse(BaseModel):
@@ -146,3 +195,43 @@ async def delete_money_plan_endpoint(
     if outcome == "not_draft":
         # Converted plans back a budget plan; archived ones are kept on purpose.
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only draft plans can be deleted")
+
+
+@router.get("/money-plans/{plan_id}", response_model=MoneyPlanDetailResponse)
+async def get_money_plan_endpoint(
+    plan_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    _require_pool(pool)
+    try:
+        plan = await get_money_plan(pool, user_id=user_id, plan_id=plan_id)
+    except Exception:
+        logger.error("Unexpected error reading money plan %s", plan_id, exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=GENERIC_ERROR_MESSAGE) from None
+    if plan is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Money plan not found")
+    return plan
+
+
+@router.post("/money-plans/{plan_id}/entries", response_model=MoneyPlanEntryResponse, status_code=status.HTTP_201_CREATED)
+async def add_money_plan_entry_endpoint(
+    plan_id: UUID,
+    payload: Annotated[CreateMoneyPlanEntryRequest, Body(examples=[{"kind": "expense", "label": "Transport", "amount": "500.00"}])],
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    _require_pool(pool)
+    try:
+        entry = await add_money_plan_entry(pool, user_id=user_id, plan_id=plan_id, **payload.model_dump())
+    except Exception:
+        logger.exception("Unexpected error adding an entry to money plan %s", plan_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+
+    if entry == "not_found":
+        raise HTTPException(status_code=404, detail="Money plan not found")
+    if entry == "not_draft":
+        raise HTTPException(status_code=409, detail="Only draft plans can have entries added")
+    if entry == "invalid_category":
+        raise HTTPException(status_code=422, detail="Choose one of your categories matching the entry's kind")
+    return entry
