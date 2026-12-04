@@ -45,7 +45,15 @@ async def test_debt_and_cash_sides_and_split_allocations(loan_client):
     await txn(overdraft_ledger, "Overdraft ledger only", 900)
     await allocate(await txn(cash, "Funded groceries", 300), 300, "Groceries")
     await allocate(await txn(cash, "Overdraft fee", 25), 25, "Overdraft charges", overdraft, "charge")
-    await allocate(await txn(cash, "Overdraft repayment", 500), 500, loan_id=overdraft, role="overdraft_repayment")
+    repayment = await txn(cash, "Overdraft repayment", 500)
+    filed = await client.post("/category-applies", json={"groups": [{
+        "transaction_ids": [str(repayment)], "kind": "loan_repayment", "loan_role": "overdraft_repayment",
+        "loan_id": str(overdraft), "per_line": True,
+    }]})
+    assert filed.status_code == 201, filed.text
+    group, = filed.json()["groups"]
+    assert (group["kind"], group["loan_role"], group["category_id"]) == ("loan_repayment", "overdraft_repayment", None)
+    assert await conn.fetchval("SELECT kind FROM category_applies WHERE id=$1", group["apply_id"]) == "loan_repayment"
 
     split = await txn(cash, "Split debit", 200)
     await allocate(split, 110, loan_id=overdraft, role="overdraft_repayment")
