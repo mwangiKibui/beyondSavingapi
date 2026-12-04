@@ -1,11 +1,17 @@
 """Run against a migrated PostgreSQL database by setting LOANS_TEST_DATABASE_URL."""
+import json
 import os
+from pathlib import Path
 from datetime import timedelta
 from uuid import uuid4
 
 import asyncpg
 import pytest
 
+from app.parsers.base import derive_opening_balance
+from app.parsers.profiles.reader import read_transactions
+from app.parsers.profiles.schema import validate_profile
+from app.repositories.transactions import insert_transactions
 from app.repositories.loan_activity import get_loan_activity
 from app.repositories.loans import list_loans
 
@@ -299,3 +305,49 @@ async def test_fuliza_overdraft_uses_only_its_own_statement_movements(loan_db):
     assert (await read())["items"][0]["transaction_id"] == repayment
     latest = (await summaries())[successor]
     assert (latest["balance"], latest["charges_month"]) == (550, 6)
+
+
+async def test_lender_columns_survive_import_and_reconcile_same_day_payments(loan_db):
+    conn = loan_db
+    sample = Path(__file__).parent / "fixtures/statements/sample_lender"
+    profile = validate_profile(json.loads((sample / "profile.json").read_text()))
+    rows = read_transactions((sample / "loan.csv").read_bytes(), profile, default_currency="KES")
+    today = await conn.fetchval("SELECT CURRENT_DATE")
+    for i, row in enumerate(rows):
+        row["txn_date"] = today - timedelta(days=2 if i == 0 else 1)
+    owner = await conn.fetchval("""
+        INSERT INTO users(email, first_name, last_name, password_hash)
+        VALUES ($1, 'Reader', 'Test', 'unusable') RETURNING id""", f"ledger-{uuid4()}@example.com")
+    ledger = await conn.fetchval("""
+        INSERT INTO accounts(user_id, account_type, nickname, account_number)
+        VALUES ($1, 'loan', 'Test debt', $2) RETURNING id""", owner, str(uuid4()))
+    loan = await conn.fetchval("""
+        INSERT INTO loans_all(user_id, kind, tracking_mode, amount, lender_other, ledger_account_id)
+        VALUES ($1, 'loan', 'new', 10000, 'Test lender', $2) RETURNING id""", owner, ledger)
+    opening, day = derive_opening_balance(rows)
+    upload = await conn.fetchval("""
+        INSERT INTO statement_imports(account_id, file_name, storage_key, opening_balance, opening_balance_date)
+        VALUES ($1, 'loan.csv', $2, $3, $4) RETURNING id""", ledger, str(uuid4()), opening, day)
+    assert await insert_transactions(conn, account_id=ledger, import_id=upload, transactions=rows) == 4
+    assert await insert_transactions(conn, account_id=ledger, import_id=upload, transactions=rows) == 0
+    summary, = await list_loans(conn, user_id=owner, kind="loan", status="active")
+    assert summary["balance"] == 6700
+    detail = await get_loan_activity(conn, user_id=owner, loan_id=loan, limit=20, offset=0)
+    assert detail["interest_paid"] == 300
+    second = next(row for row in detail["items"] if row["description"] == "Second instalment")
+    assert (second["principal"], second["interest"], second["balance_owed"], second["amount"]) == (1800, 100, 6700, 1900)
+
+    # The second file starts midway through the first file's last day.
+    # Its opening already includes earlier payments on that date.
+    from app.worker import _write_single_account_import
+
+    followup = read_transactions((sample / "december.csv").read_bytes(), profile, default_currency="KES")
+    followup[0]["txn_date"], followup[1]["txn_date"] = rows[-1]["txn_date"], today
+    december = await conn.fetchval("""
+        INSERT INTO statement_imports(account_id, file_name, storage_key)
+        VALUES ($1, 'december.csv', $2) RETURNING id""", ledger, str(uuid4()))
+    await _write_single_account_import(conn, import_id=december, account_id=ledger, transactions=followup)
+    summary, = await list_loans(conn, user_id=owner, kind="loan", status="active")
+    assert summary["balance"] == 6000
+    detail = await get_loan_activity(conn, user_id=owner, loan_id=loan, limit=20, offset=0)
+    assert detail["total"] == 5 and detail["interest_paid"] == 325

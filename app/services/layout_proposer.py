@@ -48,7 +48,8 @@ from app.services.limits import AI_LAYOUT_PROPOSALS_PER_DAY, check_limit
 
 logger = logging.getLogger(__name__)
 
-ROLES = ("date", "description", "money_in", "money_out", "signed_amount", "balance", "reference", "status", "ignore")
+ROLES = ("date", "description", "money_in", "money_out", "signed_amount", "balance",
+         "principal", "interest", "balance_owed", "reference", "status", "ignore")
 
 PROMPT = """You read the LAYOUT of a bank or mobile-money statement. The page below is masked: \
 column headings and common statement words are shown as they are; every other value is \
@@ -61,6 +62,9 @@ For each column heading in the transactions table, give its role:
 - money_out: amounts sent / debits / withdrawn
 - signed_amount: one amount column where the sign or DR/CR says the direction
 - balance: the running balance after each row
+- principal: the principal portion of a lender statement payment or advance
+- interest: the interest component of a lender statement payment
+- balance_owed: outstanding loan principal after the row
 - reference: a transaction id / receipt / reference number
 - status: e.g. completed / successful
 - ignore: anything else, e.g. a SECOND date column (a value date) when another column is the transaction date

@@ -96,6 +96,7 @@ def check_layout(
             "amount": t["amount"],
             "direction": t["direction"],
             "balance_after": t["balance_after"],
+            **{key: t[key] for key in ("principal", "interest", "balance_owed") if key in t},
         }
         for i, t in enumerate(txns[start : start + PREVIEW_ROWS], start=start)
     ]

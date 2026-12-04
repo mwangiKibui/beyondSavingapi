@@ -99,6 +99,9 @@ class PreviewRow(BaseModel):
     amount: float
     direction: Literal["in", "out"]
     balance_after: float | None
+    principal: float | None = None
+    interest: float | None = None
+    balance_owed: float | None = None
 
 
 class LayoutCheckResponse(BaseModel):
@@ -301,7 +304,7 @@ async def get_layout_endpoint(
         raise _unexpected("starting the layout", import_id, user_id) from None
 
 
-@router.post("/{import_id}/layout/check", response_model=LayoutCheckResponse)
+@router.post("/{import_id}/layout/check", response_model=LayoutCheckResponse, response_model_exclude_unset=True)
 async def check_layout_endpoint(
     import_id: UUID,
     body: LayoutRequest,

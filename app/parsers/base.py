@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from itertools import permutations
-from typing import Literal, Protocol, TypedDict
+from typing import Literal, NotRequired, Protocol, TypedDict
 
 
 # ab-325: the description of a fee a statement takes off the balance with
@@ -25,6 +25,9 @@ class ParsedTransaction(TypedDict):
     counterparty: str | None
     description: str | None
     balance_after: float | None
+    principal: NotRequired[float | None]
+    interest: NotRequired[float | None]
+    balance_owed: NotRequired[float]
     # Not a transactions column itself - written into the dedupe_hash
     # column by ab-44/ab-43. Only the parser understands its own
     # provider's reference-number format well enough to build a stable
@@ -93,14 +96,20 @@ def validate_running_balance(transactions: list[ParsedTransaction], *, opening_b
             )
 
 
+def balance_delta(txn: ParsedTransaction) -> float:
+    """Interest is part of a loan payment, but only principal changes the debt."""
+    if "balance_owed" in txn:
+        return -(txn.get("principal") or 0.0)
+    return txn["amount"] if txn["direction"] == "in" else -txn["amount"]
+
+
 def _expected_balance(transactions: list[ParsedTransaction], i: int, opening_balance: float) -> float:
     """Row i's balance replayed from the row before's STATED balance (or the
     opening balance), so one bad row doesn't fail every row after it."""
     previous = opening_balance if i == 0 else transactions[i - 1]["balance_after"]
     if previous is None:
         previous = _expected_balance(transactions, i - 1, opening_balance)
-    txn = transactions[i]
-    return round(previous + txn["amount"] if txn["direction"] == "in" else previous - txn["amount"], 2)
+    return round(previous + balance_delta(transactions[i]), 2)
 
 
 def running_balance_failures(transactions: list[ParsedTransaction], *, opening_balance: float) -> list[int]:
@@ -208,8 +217,7 @@ def derive_opening_balance(transactions: list[ParsedTransaction]) -> tuple[float
         return None, None
 
     first = transactions[0]
-    delta = first["amount"] if first["direction"] == "in" else -first["amount"]
-    return round(first["balance_after"] - delta, 2), first["txn_date"]
+    return round(first["balance_after"] - balance_delta(first), 2), first["txn_date"]
 
 
 # ab-313: moved here from parsers/mpesa.py so the shared reader runs the
@@ -242,17 +250,10 @@ def self_consistent_order(
     valid_orders = []
     for candidate in permutations(cluster):
         first = candidate[0]
-        current = round(
-            first["balance_after"] - first["amount"]
-            if first["direction"] == "in"
-            else first["balance_after"] + first["amount"],
-            2,
-        )
+        current = round(first["balance_after"] - balance_delta(first), 2)
         consistent = True
         for txn in candidate:
-            expected = round(
-                current + txn["amount"] if txn["direction"] == "in" else current - txn["amount"], 2
-            )
+            expected = round(current + balance_delta(txn), 2)
             if txn["balance_after"] is None or abs(expected - txn["balance_after"]) > 0.01:
                 consistent = False
                 break

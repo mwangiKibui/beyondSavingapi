@@ -1,0 +1,5 @@
+Date,Description,Reference,Principal,Interest,Balance Owed
+2026-11-01,Loan disbursement,LN-01,-10000.00,,10000.00
+2026-11-10,First instalment,LN-02,1500.00,125.00,8500.00
+2026-11-20,Interest payment,LN-03,,75.00,8500.00
+2026-11-30,Second instalment,LN-04,1800.00,100.00,6700.00
