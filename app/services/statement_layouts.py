@@ -146,11 +146,11 @@ async def enqueue(import_id: UUID) -> None:
     await get_redis().lpush(PARSE_JOBS_QUEUE, str(import_id))
 
 
-async def requeue_waiting(pool, *, institution_id: UUID) -> int:
+async def requeue_waiting(pool, *, institution_id: UUID, is_loan_ledger: bool) -> int:
     """Re-reads every upload of this institution waiting for support. They
     stay awaiting_support until a read succeeds (the worker then tells the
     uploader), so one that still doesn't fit just keeps waiting."""
-    waiting = await list_waiting_imports(pool, institution_id=institution_id)
+    waiting = await list_waiting_imports(pool, institution_id=institution_id, is_loan_ledger=is_loan_ledger)
     for import_id in waiting:
         await enqueue(import_id)
     return len(waiting)
@@ -179,7 +179,8 @@ async def save_layout(
     )
     await enqueue(statement_import["id"])
     try:
-        await requeue_waiting(pool, institution_id=statement_import["institution_id"])
+        await requeue_waiting(pool, institution_id=statement_import["institution_id"],
+                             is_loan_ledger=statement_import.get("is_loan_ledger", False))
     except Exception:
         logger.error("Re-reading uploads waiting for support failed", exc_info=True)
     return created

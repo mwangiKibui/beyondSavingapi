@@ -18,6 +18,11 @@ MATCH_THRESHOLD = 0.85
 _EPOCH = ""
 
 
+def is_loan_layout(profile: dict) -> bool:
+    """Distinguish lender and cash layouts before fingerprint matching."""
+    return any(c.get("role") == "balance_owed" for c in profile.get("table", {}).get("columns", []))
+
+
 def similarity(a: PageFingerprint, b: PageFingerprint) -> float:
     if a.v != b.v or a.file_type != b.file_type:
         return 0.0

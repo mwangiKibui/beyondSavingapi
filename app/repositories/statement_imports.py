@@ -139,16 +139,33 @@ async def get_import_owned_by_user(pool: asyncpg.Pool, *, import_id: UUID, user_
     return dict(row) if row else None
 
 
+# Cash accounts use a provider name and type. A dedicated debt ledger takes
+# its lender from the owner's loan. Free-text lenders resolve only when a
+# single active directory entry matches, including entries added after upload.
+_IMPORT_PROVIDER_JOINS = r"""
+    LEFT JOIN loans l ON l.ledger_account_id = a.id AND l.user_id = a.user_id
+    LEFT JOIN institutions i ON (l.id IS NULL AND i.name = a.provider AND i.type = a.account_type)
+        OR i.id = COALESCE(l.institution_id, (
+            SELECT (array_agg(candidate.id))[1]
+            FROM institutions candidate
+            WHERE l.lender_other IS NOT NULL AND candidate.retired_at IS NULL
+              AND lower(regexp_replace(candidate.name, '\s', '', 'g'))
+                  = lower(regexp_replace(l.lender_other, '\s', '', 'g'))
+            HAVING count(*) = 1
+        ))
+"""
+_IMPORT_PROVIDER = "COALESCE(i.name, l.lender_other, a.provider) AS provider"
+_IS_LOAN_LEDGER = "a.account_type IN ('loan', 'overdraft') AS is_loan_ledger"
+
+
 async def get_import_for_processing(pool: asyncpg.Pool, *, import_id: UUID) -> dict | None:
     row = await pool.fetchrow(
-        """
+        f"""
         SELECT si.id, si.account_id, si.storage_key, si.file_name, si.status, si.fingerprint,
-               si.profile_id, a.provider, a.currency, a.user_id, i.id AS institution_id
+               si.profile_id, {_IMPORT_PROVIDER}, {_IS_LOAN_LEDGER}, a.currency, a.user_id, i.id AS institution_id
         FROM statement_imports si
         JOIN accounts a ON a.id = si.account_id
-        -- ab-312: the institution whose profiles may read this file
-        -- (matched by name + type; accounts.provider has no FK).
-        LEFT JOIN institutions i ON i.name = a.provider AND i.type = a.account_type
+        {_IMPORT_PROVIDER_JOINS}
         WHERE si.id = $1
         """,
         import_id,
@@ -443,15 +460,28 @@ async def set_import_status(pool, *, import_id: UUID, status: str) -> None:
     )
 
 
+async def wait_for_lender_layout(pool, *, import_id: UUID, profile_id: UUID | None) -> bool:
+    """Only the first pending job can hand this file to support. A stale
+    job cannot overwrite a subsequent successful read or layout choice."""
+    result = await pool.fetchval(
+        """
+        UPDATE statement_imports SET status = 'awaiting_support', error_detail = NULL
+        WHERE id = $1 AND status = 'pending' AND profile_id IS NOT DISTINCT FROM $2
+        RETURNING id
+        """, import_id, profile_id,
+    )
+    return result is not None
+
+
 async def get_import_for_layout(pool, *, import_id: UUID, user_id: UUID) -> dict | None:
     """The uploader's own import, with what the wizard needs."""
     row = await pool.fetchrow(
-        """
+        f"""
         SELECT si.id, si.status, si.storage_key, si.file_name, si.fingerprint,
-               a.provider, a.currency, i.id AS institution_id
+               {_IMPORT_PROVIDER}, {_IS_LOAN_LEDGER}, a.currency, i.id AS institution_id
         FROM statement_imports si
         JOIN accounts a ON a.id = si.account_id
-        LEFT JOIN institutions i ON i.name = a.provider AND i.type = a.account_type
+        {_IMPORT_PROVIDER_JOINS}
         WHERE si.id = $1 AND a.user_id = $2
         """,
         import_id,
@@ -464,12 +494,12 @@ async def get_waiting_import(pool, *, import_id: UUID) -> dict | None:
     """ab-317: an upload waiting for support, for an admin to map - any
     user's, but only while it waits, and nothing about who uploaded it."""
     row = await pool.fetchrow(
-        """
+        f"""
         SELECT si.id, si.status, si.storage_key, si.file_name, si.fingerprint,
-               a.provider, a.currency, i.id AS institution_id
+               {_IMPORT_PROVIDER}, {_IS_LOAN_LEDGER}, a.currency, i.id AS institution_id
         FROM statement_imports si
         JOIN accounts a ON a.id = si.account_id
-        LEFT JOIN institutions i ON i.name = a.provider AND i.type = a.account_type
+        {_IMPORT_PROVIDER_JOINS}
         WHERE si.id = $1 AND si.status = 'awaiting_support'
         """,
         import_id,
@@ -481,13 +511,13 @@ async def list_awaiting_support(pool, *, limit: int, offset: int) -> tuple[list[
     """ab-317: the admin queue, newest first. The file name is used only to
     tell the file type; it never leaves this function."""
     rows = await pool.fetch(
-        """
+        f"""
         SELECT si.id, si.created_at AS uploaded_at, si.file_name, si.fingerprint,
-               a.provider, i.id AS institution_id, i.name AS institution_name,
+               {_IMPORT_PROVIDER}, i.id AS institution_id, i.name AS institution_name,
                count(*) OVER () AS total
         FROM statement_imports si
         JOIN accounts a ON a.id = si.account_id
-        LEFT JOIN institutions i ON i.name = a.provider AND i.type = a.account_type
+        {_IMPORT_PROVIDER_JOINS}
         WHERE si.status = 'awaiting_support'
         ORDER BY si.created_at DESC, si.id
         LIMIT $1 OFFSET $2
@@ -506,19 +536,21 @@ async def list_awaiting_support(pool, *, limit: int, offset: int) -> tuple[list[
     return items, int(total)
 
 
-async def list_waiting_imports(pool, *, institution_id: UUID) -> list[UUID]:
+async def list_waiting_imports(pool, *, institution_id: UUID, is_loan_ledger: bool) -> list[UUID]:
     """Uploads of this institution waiting for support - to re-read once a
     layout for it becomes active."""
     rows = await pool.fetch(
-        """
+        f"""
         SELECT si.id
         FROM statement_imports si
         JOIN accounts a ON a.id = si.account_id
-        JOIN institutions i ON i.name = a.provider AND i.type = a.account_type
+        {_IMPORT_PROVIDER_JOINS}
         WHERE si.status = 'awaiting_support' AND i.id = $1
+          AND (a.account_type IN ('loan', 'overdraft')) = $2
         ORDER BY si.created_at
         """,
         institution_id,
+        is_loan_ledger,
     )
     return [r["id"] for r in rows]
 

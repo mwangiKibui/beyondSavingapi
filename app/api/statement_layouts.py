@@ -25,6 +25,7 @@ from app.repositories.ai_layout_proposals import latest_proposed_profile
 from app.repositories.column_heading_choices import learned_roles, record_choices
 from app.repositories.notifications import notify_admins_layout_waiting
 from app.repositories.statement_imports import get_import_for_layout, set_import_status
+from app.parsers.profiles.matching import is_loan_layout
 from app.services.statement_files import file_type_of
 from app.parsers.profiles.reader import with_learned_skip_rows
 from app.services.statement_layouts import (
@@ -64,6 +65,7 @@ class PageSnapshot(BaseModel):
 
 
 class LayoutStartResponse(BaseModel):
+    is_loan_ledger: bool = False
     file_type: Literal["pdf", "csv", "xlsx"]
     provider: str
     # Our first guess at the layout (a profile), or None if we found no table.
@@ -148,9 +150,14 @@ def _file_type(statement_import: dict) -> str:
 def _profile_for(statement_import: dict, raw: dict):
     """Validates the mapping; its file type always follows the upload."""
     try:
-        return parse_profile({**raw, "file_type": _file_type(statement_import)})
+        profile = parse_profile({**raw, "file_type": _file_type(statement_import)})
     except InvalidStatementProfile as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)) from None
+    if is_loan_layout(raw) != statement_import.get("is_loan_ledger", False):
+        detail = ("Choose the principal and balance owed columns for this loan ledger."
+                  if statement_import.get("is_loan_ledger") else "Use a cash account layout for this statement.")
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+    return profile
 
 
 def _unexpected(action: str, import_id: UUID, user_id: UUID) -> HTTPException:
@@ -175,6 +182,7 @@ async def start_layout(pool, statement_import: dict) -> dict:
     return {
         "file_type": file_type,
         "provider": statement_import["provider"],
+        "is_loan_ledger": statement_import.get("is_loan_ledger", False),
         **start,
         "guess": guess,
         "suggestion_sources": sources,

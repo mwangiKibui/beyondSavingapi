@@ -1,5 +1,6 @@
 import os
 
+import asyncpg
 import pytest
 
 os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:5432/test")
@@ -113,3 +114,18 @@ def allocation_pool():
     pool = MagicMock()
     pool.acquire.return_value.__aenter__.return_value = MagicMock(execute=AsyncMock())
     return pool
+
+
+@pytest.fixture
+async def loan_db():
+    dsn = os.environ.get("LOANS_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("LOANS_TEST_DATABASE_URL is required for the PostgreSQL loan test")
+    conn = await asyncpg.connect(dsn)
+    tx = conn.transaction()
+    await tx.start()
+    try:
+        yield conn
+    finally:
+        await tx.rollback()
+        await conn.close()

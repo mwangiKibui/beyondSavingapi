@@ -433,3 +433,11 @@ def test_saving_adds_the_footer_the_file_repeats_as_a_skip_row(client, api):
     assert client.put(url(), json={"profile": PROFILE}).status_code == 200
     saved = api.save.call_args.kwargs["profile"]
     assert {"match": "starts_with", "text": "Printed On:"} in [r.model_dump() for r in saved.table.skip_rows]
+
+
+def test_loan_ledger_setup_expects_a_lender_layout(client, api):
+    api.record.update(status="awaiting_support", is_loan_ledger=True)
+    assert client.get(url()).json()["is_loan_ledger"] is True
+    response = client.post(url("/check"), json={"profile": PROFILE})
+    assert response.status_code == 422
+    assert "loan" in response.json()["detail"].lower()

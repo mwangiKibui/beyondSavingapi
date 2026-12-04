@@ -69,6 +69,8 @@ class HandleResult:
 
 
 def _classify(row: dict, *, provider: str, owned: frozenset[str], secret: str) -> Handling | None:
+    if row.get("account_type") in ("loan", "overdraft"):
+        return Handling(kind="loan", reason="Recorded on the lender’s ledger")
     key = extract_key(provider=provider, description=row["description"], direction=row["direction"], secret=secret)
     return classify_row(
         provider=provider,

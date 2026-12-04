@@ -11,6 +11,7 @@ whenever a layout becomes active.
 import logging
 from uuid import UUID
 
+from app.parsers.profiles.matching import is_loan_layout
 from app.parsers.profiles.schema import InvalidStatementProfile, validate_profile
 from app.repositories.statement_profiles import (
     create_profile,
@@ -39,10 +40,10 @@ async def _locked(conn, profile_id: UUID) -> dict:
     return row
 
 
-async def _reread(pool, institution_id: UUID) -> None:
+async def _reread(pool, institution_id: UUID, profile: dict) -> None:
     """Never undoes the change: a waiting upload is re-read on the next change anyway."""
     try:
-        await requeue_waiting(pool, institution_id=institution_id)
+        await requeue_waiting(pool, institution_id=institution_id, is_loan_ledger=is_loan_layout(profile))
     except Exception:
         logger.error("Re-reading uploads waiting for support failed", exc_info=True)
 
@@ -60,7 +61,7 @@ async def restore_layout(pool, *, profile_id: UUID) -> None:
         await retire_other_active(
             conn, institution_id=row["institution_id"], fingerprint=row["fingerprint"], keep_id=profile_id
         )
-    await _reread(pool, row["institution_id"])
+    await _reread(pool, row["institution_id"], row["profile"])
 
 
 async def edit_layout(pool, *, profile_id: UUID, profile: dict, admin_id: UUID) -> dict:
@@ -82,5 +83,5 @@ async def edit_layout(pool, *, profile_id: UUID, profile: dict, admin_id: UUID) 
         await retire_other_active(
             conn, institution_id=row["institution_id"], fingerprint=row["fingerprint"], keep_id=created["id"]
         )
-    await _reread(pool, row["institution_id"])
+    await _reread(pool, row["institution_id"], clean)
     return created

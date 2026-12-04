@@ -14,9 +14,10 @@ from uuid import UUID
 from app.parsers.base import ParsedTransaction
 from app.parsers.profiles.builtin import load_builtin_profiles
 from app.parsers.profiles.fingerprint import fingerprint_file
-from app.parsers.profiles.matching import match_profile
+from app.parsers.profiles.matching import is_loan_layout, match_profile
 from app.parsers.profiles.reader import read_best_grouping
 from app.parsers.profiles.schema import validate_profile
+from app.services.statement_layouts import requeue_waiting
 from app.repositories.statement_profiles import (
     create_profile,
     find_institution_id,
@@ -134,7 +135,9 @@ async def ensure_builtin_profiles(pool) -> None:
                 # (which must stay retired until an admin restores it).
                 if any(r["fingerprint"] == builtin.fingerprint and r["profile"] == clean for r in stored):
                     continue
-                current = [r for r in stored if r.get("status", "active") == "active"]
+                loan_layout = is_loan_layout(clean)
+                current = [r for r in stored if r.get("status", "active") == "active"
+                           and is_loan_layout(r["profile"]) == loan_layout]
                 created = await create_profile(
                     conn,
                     institution_id=institution_id,
@@ -148,3 +151,8 @@ async def ensure_builtin_profiles(pool) -> None:
                 logger.info("Built-in profile %s stored as version %s", builtin.key, created["version"])
         except Exception:
             logger.error("Storing built-in profile %s failed", builtin.key, exc_info=True)
+            continue
+        try:
+            await requeue_waiting(pool, institution_id=institution_id, is_loan_ledger=loan_layout)
+        except Exception:
+            logger.error("Re-reading waiting uploads for built-in %s failed", builtin.key, exc_info=True)
