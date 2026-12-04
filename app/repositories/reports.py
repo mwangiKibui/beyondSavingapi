@@ -8,6 +8,10 @@ import asyncpg
 from app.repositories.budget_plans import plan_totals
 from app.services.row_kind import (
     BUCKET,
+    CASH_SUB_LEDGER_SQL,
+    DEBT_ACCOUNT_TYPES_SQL,
+    debt_principal,
+    effective_handling_sql,
     allocation_transfer_saving,
     counted_amount,
     is_transfer_allocation_sql,
@@ -16,6 +20,7 @@ from app.services.row_kind import (
     transaction_kind,
     transaction_refund,
     transaction_saving,
+    unhandled_fuliza_principal_sql,
 )
 
 ZERO = Decimal("0.00")
@@ -72,7 +77,7 @@ async def fetch_report_rows(pool: asyncpg.Pool, filters: ReportFilters) -> list[
     exactly the report's one currency - never a cross-currency sum.
     """
     rows = await pool.fetch(
-        """
+        f"""
         SELECT
             t.id AS transaction_id,
             t.txn_date,
@@ -81,7 +86,7 @@ async def fetch_report_rows(pool: asyncpg.Pool, filters: ReportFilters) -> list[
             t.direction,
             t.counterparty,
             t.description,
-            t.handled_as,
+            {effective_handling_sql()} AS handled_as,
             t.transfer_group_id,
             sl.role AS sub_ledger_role,
             acc.account_type,
@@ -94,6 +99,7 @@ async def fetch_report_rows(pool: asyncpg.Pool, filters: ReportFilters) -> list[
             a.transfer_reason_id,
             src_acc.account_type AS source_account_type,
             src_sl.role AS source_sub_ledger_role,
+            a.original_amount,
             a.amount AS alloc_amount,
             a.currency AS alloc_currency
         FROM transactions t
@@ -104,6 +110,8 @@ async def fetch_report_rows(pool: asyncpg.Pool, filters: ReportFilters) -> list[
         LEFT JOIN accounts src_acc ON src_acc.id = a.source_account_id
         LEFT JOIN sub_ledgers src_sl ON src_sl.id = a.source_sub_ledger_id
         WHERE acc.user_id = $1
+          AND acc.account_type NOT IN {DEBT_ACCOUNT_TYPES_SQL} AND {CASH_SUB_LEDGER_SQL}
+          AND NOT ({unhandled_fuliza_principal_sql("acc")})
           AND t.currency = $2
           AND ($3::uuid IS NULL OR t.account_id = $3)
           AND ($4::date IS NULL OR t.txn_date >= $4)
@@ -174,25 +182,25 @@ def build_report(rows: list[dict], *, currency: str) -> dict:
         direction = first["direction"]
 
         kind = transaction_kind(alloc_rows)
+        if kind == "borrowed":
+            continue
         allocated = sum(
-            (row["alloc_amount"] for row in alloc_rows if row["allocation_id"] is not None),
+            (row.get("original_amount", row["alloc_amount"]) for row in alloc_rows if row["allocation_id"] is not None),
             ZERO,
         )
 
-        # Borrowed money is netted out whole, its saving part too - the
-        # same as the dashboard (ab-287). A transfer is too, but one into
-        # or out of savings moves the Saving bucket (ab-293).
-        saving = transaction_saving(alloc_rows) if kind in ("counted", "saving", "transfer") else ZERO
+        # A transfer into or out of a savings place moves the Saving bucket.
+        saving = transaction_saving(alloc_rows)
         total_saving += saving
         if kind == "counted":
+            cash_amount = txn_amount - debt_principal(alloc_rows)
             if direction == "in":
                 # ab-286: the part filed as a refund comes off money out.
                 refund = transaction_refund(alloc_rows)
-                payouts = sum((r["alloc_amount"] for r in alloc_rows if r.get("loan_role") == "payout"), ZERO)
-                total_in += txn_amount - refund - payouts
+                total_in += cash_amount - refund
                 total_out -= refund
             else:
-                total_out += txn_amount - saving
+                total_out += cash_amount - saving
 
         remainder = txn_amount - allocated
         if remainder > ZERO:
@@ -202,10 +210,10 @@ def build_report(rows: list[dict], *, currency: str) -> dict:
             if row["allocation_id"] is None:
                 continue
             row_kind = kind_of_row(row)
-            if row_kind == "transfer":
+            if row_kind in ("transfer", "borrowed"):
                 continue
             if row["category_id"] is None:
-                if row_kind not in ("saving", "borrowed"):
+                if row_kind != "saving":
                     reconciled_no_category_total += row["alloc_amount"]
                 continue
             bucket = by_category.setdefault(
@@ -266,18 +274,22 @@ def build_csv_rows(rows: list[dict]) -> list[dict]:
     csv_rows = []
     for alloc_rows in _group_by_transaction(rows).values():
         first = alloc_rows[0]
+        principal = debt_principal(alloc_rows)
+        cash_amount = first["txn_amount"] - principal
+        if transaction_kind(alloc_rows) == "borrowed" or (principal and not cash_amount):
+            continue
         category_names = [
             # ab-286: a refund reads "Refund · Groceries".
             f"Refund · {row['category_name']}" if kind_of_row(row) == "refund" else row["category_name"]
             for row in alloc_rows
-            if row["category_id"] is not None and kind_of_row(row) != "transfer"
+            if row["category_id"] is not None and kind_of_row(row) not in ("borrowed", "transfer")
         ]
         csv_rows.append(
             {
                 "txn_date": first["txn_date"],
                 "account_nickname": first["account_nickname"],
                 "direction": first["direction"],
-                "amount": first["txn_amount"],
+                "amount": cash_amount,
                 "currency": first["txn_currency"],
                 "categories": ", ".join(category_names) if category_names else "—",
                 "counterparty": first["counterparty"] or "",
@@ -311,7 +323,7 @@ async def fetch_account_summary_rows(pool: asyncpg.Pool, *, user_id: UUID, accou
     directly.
     """
     rows = await pool.fetch(
-        """
+        f"""
         SELECT
             a.id AS account_id,
             a.nickname AS account_nickname,
@@ -323,20 +335,20 @@ async def fetch_account_summary_rows(pool: asyncpg.Pool, *, user_id: UUID, accou
             al.category_id,
             c.type AS category_type,
             c.entry_type AS category_entry_type,
-            t.handled_as,
+            {effective_handling_sql()} AS handled_as,
             t.transfer_group_id,
             sl.role AS sub_ledger_role,
             a.account_type,
             src_acc.account_type AS source_account_type,
             src_sl.role AS source_sub_ledger_role
         FROM accounts a
-        LEFT JOIN transactions t ON t.account_id = a.id
-        LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
+        LEFT JOIN (transactions t LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id)
+            ON t.account_id = a.id AND {CASH_SUB_LEDGER_SQL}
         LEFT JOIN allocations al ON al.transaction_id = t.id
         LEFT JOIN categories c ON c.id = al.category_id
         LEFT JOIN accounts src_acc ON src_acc.id = al.source_account_id
         LEFT JOIN sub_ledgers src_sl ON src_sl.id = al.source_sub_ledger_id
-        WHERE a.user_id = $1
+        WHERE a.user_id = $1 AND a.account_type NOT IN {DEBT_ACCOUNT_TYPES_SQL}
           AND ($2::uuid IS NULL OR a.id = $2)
         ORDER BY a.nickname
         """,
@@ -573,7 +585,7 @@ async def get_transfers(
     from/to filter transactions.txn_date. The other side is only read from
     the same user's accounts."""
     rows = await pool.fetch(
-        """
+        f"""
         SELECT
             al.id, al.amount, al.currency,
             al.source_account_id, sa.nickname AS source_account_nickname,
@@ -588,7 +600,7 @@ async def get_transfers(
             oacc.nickname AS other_account_name, osl.name AS other_sub_ledger_name,
             EXISTS (
                 SELECT 1 FROM allocations oal
-                WHERE oal.transaction_id = o.id AND {OTHER_IS_TRANSFER}
+                WHERE oal.transaction_id = o.id AND {is_transfer_allocation_sql("oal")}
             ) AS other_is_transfer
         FROM allocations al
         JOIN transactions t ON t.id = al.transaction_id
@@ -608,14 +620,12 @@ async def get_transfers(
         ) o ON TRUE
         LEFT JOIN accounts oacc ON oacc.id = o.account_id
         LEFT JOIN sub_ledgers osl ON osl.id = o.sub_ledger_id
-        WHERE acc.user_id = $1
-          AND {IS_TRANSFER}
+        WHERE acc.user_id = $1 AND acc.account_type NOT IN {DEBT_ACCOUNT_TYPES_SQL} AND {CASH_SUB_LEDGER_SQL}
+          AND {is_transfer_allocation_sql("al")}
           AND ($2::date IS NULL OR t.txn_date >= $2)
           AND ($3::date IS NULL OR t.txn_date <= $3)
         ORDER BY t.txn_date DESC, al.created_at DESC, al.id
-        """.replace("{IS_TRANSFER}", is_transfer_allocation_sql("al")).replace(
-            "{OTHER_IS_TRANSFER}", is_transfer_allocation_sql("oal")
-        ),
+        """,
         user_id,
         from_date,
         to_date,

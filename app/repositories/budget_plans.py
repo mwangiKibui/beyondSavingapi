@@ -6,6 +6,8 @@ import asyncpg
 
 from app.services.row_kind import (
     ALLOCATION_KIND_SQL,
+    CASH_SUB_LEDGER_SQL,
+    DEBT_ACCOUNT_TYPES_SQL,
     COUNTED_ALLOCATION_SQL,
     SAVED_ALLOCATION_SQL,
     category_spend_sql,
@@ -179,11 +181,11 @@ async def plan_totals(
     no user_id, so ownership comes from the transaction's account.
     total_saving (ab-259) is net money into savings (app.services.row_kind)."""
     row = await pool.fetchrow(
-        """
+        f"""
         SELECT
-            COALESCE(SUM({INCOME_AMOUNT}), 0) AS total_income,
+            COALESCE(SUM({income_amount_sql()}), 0) AS total_income,
             -- ab-286: refunds come off spending.
-            COALESCE(SUM({SPENDING_AMOUNT}), 0) AS total_expenditure,
+            COALESCE(SUM({spending_amount_sql()}), 0) AS total_expenditure,
             COALESCE(SUM({SAVED_ALLOCATION_SQL}), 0) AS total_saving
         FROM allocations a
         JOIN transactions t ON t.id = a.transaction_id
@@ -191,11 +193,11 @@ async def plan_totals(
         LEFT JOIN categories c ON c.id = a.category_id
         LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
         WHERE acc.user_id = $1
+          AND acc.account_type NOT IN {DEBT_ACCOUNT_TYPES_SQL} AND {CASH_SUB_LEDGER_SQL}
           AND a.currency = $2
           AND t.txn_date >= $3::date
           AND t.txn_date <= $4::date
-        """.replace("{INCOME_AMOUNT}", income_amount_sql()).replace("{SPENDING_AMOUNT}", spending_amount_sql())
-        .replace("{SAVED_ALLOCATION_SQL}", SAVED_ALLOCATION_SQL),
+        """,
         user_id,
         currency,
         starts_at,
@@ -223,29 +225,30 @@ async def list_plan_money_flows(
         return None
 
     async def fetch_direction(direction: str) -> list[dict]:
+        amount_sql = income_amount_sql() if direction == "in" else spending_amount_sql()
         rows = await pool.fetch(
-            """
+            f"""
             SELECT
                 a.id,
                 t.txn_date,
                 t.counterparty,
                 t.description,
                 c.name AS category_name,
-                {AMOUNT} AS amount,
+                {amount_sql} AS amount,
                 a.currency
             FROM allocations a
             JOIN transactions t ON t.id = a.transaction_id
             JOIN accounts acc ON acc.id = t.account_id
+            LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
             LEFT JOIN categories c ON c.id = a.category_id
             WHERE acc.user_id = $1
+              AND acc.account_type NOT IN {DEBT_ACCOUNT_TYPES_SQL} AND {CASH_SUB_LEDGER_SQL}
               AND a.currency = $2
               AND {ALLOCATION_KIND_SQL} = ANY($3::text[])
               AND t.txn_date >= $4::date
               AND t.txn_date <= $5::date
             ORDER BY t.txn_date DESC
-            """.replace("{ALLOCATION_KIND_SQL}", ALLOCATION_KIND_SQL).replace(
-                "{AMOUNT}", income_amount_sql() if direction == "in" else spending_amount_sql()
-            ),
+            """,
             user_id,
             plan["currency"],
             # ab-286: refunds are listed under Money Out, negative.
@@ -299,7 +302,7 @@ async def list_budget_plans(
     for plan_row in plan_rows:
         plan = dict(plan_row)
         budget_rows = await pool.fetch(
-            """
+            f"""
             SELECT
                 b.id,
                 b.category_id,
@@ -307,13 +310,15 @@ async def list_budget_plans(
                 c.type AS category_type,
                 b.limit_amount,
                 COALESCE((
-                    SELECT SUM({CATEGORY_SPEND})
+                    SELECT SUM({category_spend_sql(c="ac")})
                     FROM allocations a
                     JOIN transactions t ON t.id = a.transaction_id
                     JOIN accounts acc ON acc.id = t.account_id
+                    LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
                     JOIN categories ac ON ac.id = a.category_id
                     WHERE a.category_id = b.category_id
                       AND acc.user_id = $5
+                      AND acc.account_type NOT IN {DEBT_ACCOUNT_TYPES_SQL} AND {CASH_SUB_LEDGER_SQL}
                       AND a.currency = $2
                       AND t.txn_date >= $3::date
                       AND t.txn_date <= $4::date
@@ -322,7 +327,7 @@ async def list_budget_plans(
             JOIN categories c ON c.id = b.category_id
             WHERE b.plan_id = $1
             ORDER BY c.name ASC
-            """.replace("{CATEGORY_SPEND}", category_spend_sql(c="ac")),
+            """,
             plan["id"],
             plan["currency"],
             plan["starts_at"],

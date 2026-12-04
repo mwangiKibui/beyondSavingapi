@@ -4,7 +4,15 @@ from uuid import UUID
 
 import asyncpg
 
-from app.services.row_kind import TRANSACTION_KIND_SQL, TRANSACTION_REFUND_SQL, TRANSACTION_SAVING_SQL
+from app.services.row_kind import (
+    CASH_SUB_LEDGER_SQL,
+    DEBT_ACCOUNT_TYPES_SQL,
+    DEBT_ROLES_SQL,
+    TRANSACTION_KIND_SQL,
+    TRANSACTION_REFUND_SQL,
+    TRANSACTION_SAVING_SQL,
+    unhandled_fuliza_principal_sql,
+)
 from app.repositories.reports import (
     ZERO,
     fetch_budget_plan_rows,
@@ -43,7 +51,7 @@ async def fetch_dashboard_rows(
     by currency already scopes every joined transaction to it too.
     """
     rows = await pool.fetch(
-        """
+        f"""
         SELECT
             a.id AS account_id,
             a.nickname AS account_nickname,
@@ -55,17 +63,15 @@ async def fetch_dashboard_rows(
             {TRANSACTION_KIND_SQL} AS kind,
             {TRANSACTION_SAVING_SQL} AS saving,
             {TRANSACTION_REFUND_SQL} AS refund,
-            (SELECT SUM(payout.original_amount) FROM allocations payout
-             WHERE payout.transaction_id = t.id AND payout.loan_role = 'payout') AS borrowed
+            (SELECT SUM(al.original_amount) FROM allocations al
+             WHERE al.transaction_id = t.id AND al.loan_role IN {DEBT_ROLES_SQL}) AS debt_principal
         FROM accounts a
-        LEFT JOIN transactions t
-            ON t.account_id = a.id AND t.txn_date >= $3 AND t.txn_date <= $4
-        LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
-        WHERE a.user_id = $1 AND a.currency = $2
+        LEFT JOIN (transactions t LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id)
+            ON t.account_id = a.id AND t.txn_date >= $3 AND t.txn_date <= $4 AND {CASH_SUB_LEDGER_SQL}
+            AND NOT ({unhandled_fuliza_principal_sql("a")})
+        WHERE a.user_id = $1 AND a.currency = $2 AND a.account_type NOT IN {DEBT_ACCOUNT_TYPES_SQL}
         ORDER BY a.nickname
-        """.replace("{TRANSACTION_KIND_SQL}", TRANSACTION_KIND_SQL).replace(
-            "{TRANSACTION_SAVING_SQL}", TRANSACTION_SAVING_SQL
-        ).replace("{TRANSACTION_REFUND_SQL}", TRANSACTION_REFUND_SQL),
+        """,
         user_id,
         currency,
         from_date,
@@ -111,17 +117,18 @@ def build_dashboard(rows: list[dict], *, total_budget: Decimal, currency: str) -
             # ab-259: neither income nor spending; ab-293: a transfer only
             # counts as what it moves into or out of savings.
             continue
+        cash_amount = row["txn_amount"] - (row.get("debt_principal") or ZERO)
         if row["direction"] == "in":
             # ab-286: the part filed as a refund comes off money out.
             refund = row.get("refund") or ZERO
-            income = row["txn_amount"] - refund - (row.get("borrowed") or ZERO)
+            income = cash_amount - refund
             bucket["money_in"] += income
             total_in += income
             bucket["money_out"] -= refund
             total_out -= refund
         else:
-            bucket["money_out"] += row["txn_amount"] - saving
-            total_out += row["txn_amount"] - saving
+            bucket["money_out"] += cash_amount - saving
+            total_out += cash_amount - saving
 
     return {
         "currency": currency,

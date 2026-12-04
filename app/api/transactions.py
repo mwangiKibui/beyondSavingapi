@@ -41,12 +41,13 @@ from app.repositories.transactions import (
 )
 from app.repositories.transfer_reasons import get_transfer_reasons_by_ids
 from app.services.import_handling import HandlingRejected, change_handled_category, undo_handling
-from app.services.category_applies import ApplyGroup, edit_allocation
+from app.services.category_applies import ApplyGroup, apply_groups, edit_allocation
 from app.services.transaction_delete import delete_manual_transaction, restore_manual_transaction
 from app.services.rule_updates import remember_preferred
 from app.services.closed_periods import CLOSED_PERIOD, closed_ids
 from app.repositories import closed_periods as closed_periods_repo
 from app.repositories.category_suggestions import get_user_categories
+from app.services.row_kind import is_debt_ledger
 from app.services.loan_allocations import (
     LoanLink, LoanRole, default_repayment_category, owned_loans, validate_category, validate_link,
 )
@@ -510,7 +511,7 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
         )
 
         for item in body.allocations:
-            if item.category_id is not None and not item.refund:
+            if item.category_id is not None and not item.refund and not is_debt_ledger(transaction):
                 key = (item.category_id, transaction["txn_date"], transaction["currency"])
                 effects.alerts[key] = effects.alerts.get(key, Decimal(0)) + Decimal(str(item.amount))
 
@@ -745,7 +746,7 @@ async def _update_allocation(transaction_id, allocation_id, body, *, user_id, po
             **({"change_loan": True, "loan_id": loan_id, "loan_role": role} if change_loan else {}),
         )
 
-        if category_id is not None and not is_refund:
+        if category_id is not None and not is_refund and not is_debt_ledger(transaction):
             added = Decimal(str(amount)) - (Decimal(0) if category_changed else Decimal(str(current_amount)))
             if added > 0:
                 effects.alerts[category_id, transaction["txn_date"], transaction["currency"]] = added
@@ -1000,6 +1001,7 @@ async def _bulk_allocate(body, *, user_id, pool, effects):
 
 
 class TransactionCreateItem(BaseModel):
+    client_id: UUID | None = None
     account_id: UUID
     sub_ledger_id: UUID | None = None
     txn_date: date
@@ -1014,6 +1016,8 @@ class TransactionCreateItem(BaseModel):
 
 
 class CreateTransactionsRequest(BaseModel):
+    repayment_for_loan_id: UUID | None = None
+    existing_repayment_ids: list[UUID] = Field(default_factory=list, max_length=5000)
     transactions: list[TransactionCreateItem] = Field(min_length=1)
 
 
@@ -1089,8 +1093,7 @@ async def create_transactions_endpoint(
             if await closed_periods_repo.closed_dates(pool, account_id=account_id, dates=dates):
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=CLOSED_PERIOD)
 
-        created = await insert_manual_transactions(
-            pool,
+        manual_rows = dict(
             account_ids=[item.account_id for item in body.transactions],
             sub_ledger_ids=[item.sub_ledger_id for item in body.transactions],
             txn_dates=[item.txn_date for item in body.transactions],
@@ -1099,6 +1102,27 @@ async def create_transactions_endpoint(
             directions=[item.direction for item in body.transactions],
             descriptions=[item.description for item in body.transactions],
         )
+        if body.repayment_for_loan_id is not None:
+            async with pool.acquire() as conn, conn.transaction():
+                try:
+                    created = await insert_manual_transactions(
+                        conn, **manual_rows, client_ids=[item.client_id for item in body.transactions],
+                    )
+                except asyncpg.UniqueViolationError:
+                    raise HTTPException(409, "A repayment was already submitted. Check the loan activity.") from None
+                ids = [*body.existing_repayment_ids, *(row["id"] for row in created)]
+                result = await apply_groups(
+                    conn, user_id=user_id, secret=get_settings().suggestion_key_secret,
+                    groups=[ApplyGroup(transaction_ids=[tid], kind="loan_repayment", per_line=True,
+                                       loan_id=body.repayment_for_loan_id, loan_role="repayment") for tid in ids],
+                )
+            await alerts_after_apply(pool, user_id=user_id, result=result)
+        else:
+            if body.existing_repayment_ids:
+                raise HTTPException(422, "Choose the loan for these repayments.")
+            created = await insert_manual_transactions(pool, **manual_rows)
+    except AllocationRejected as exc:
+        raise HTTPException(exc.status_code, exc.detail) from None
     except HTTPException:
         raise
     except Exception:
@@ -1117,9 +1141,7 @@ async def create_transactions_endpoint(
         {
             **row,
             "sub_ledger_name": sub_ledger_names.get(row["sub_ledger_id"]),
-            # A transaction this endpoint just created can't already have
-            # an allocation - always unreconciled, no need to query.
-            "status": "unreconciled",
+            "status": "reconciled" if body.repayment_for_loan_id else "unreconciled",
         }
         for row in created
     ]
