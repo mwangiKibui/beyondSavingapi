@@ -561,7 +561,7 @@ async def apply_groups(
 
     # ab-285: a transfer from/to one of the user's accounts pairs with that
     # account's row when its statement is already uploaded.
-    if any(o["account_id"] is not None for o in others):
+    if any(o["account_id"] is not None for o in others) or any(g.other_sub_ledger_id for g in groups):
         await pair_hand_filed_transfers(conn, user_id=user_id)
 
     if remembered:
@@ -602,7 +602,10 @@ async def _resolve_other_sides(conn, *, user_id: UUID, groups: list[ApplyGroup],
     account; an account added from the drawer is created here, in the same
     save, with the same checks (and accounts_max limit) as POST /accounts."""
     requested = [g.other_sub_ledger_id for g in groups if g.other_sub_ledger_id]
-    sub_ledgers = {s["id"]: s for s in await get_sub_ledgers_by_ids(conn, sub_ledger_ids=requested, user_id=user_id)} if requested else {}
+    sub_ledgers = {}
+    if requested:
+        ledgers = await get_sub_ledgers_by_ids(conn, sub_ledger_ids=requested, user_id=user_id)
+        sub_ledgers = {s["id"]: s for s in ledgers}
     out, created = [], []
     for g in groups:
         given = sum([g.other_sub_ledger_id is not None, g.other_account_id is not None, g.new_account is not None, bool(g.someone_else_name)])

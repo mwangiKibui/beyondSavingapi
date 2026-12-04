@@ -316,3 +316,22 @@ async def test_picking_an_existing_account_ignores_accounts_max(db, limits):
     await run(db, [a], [ApplyGroup(transaction_ids=[a["id"]], transfer_reason_id=BETWEEN["id"],
                                    other_account_id=other["id"])])
     db["create_account"].assert_not_awaited()
+
+
+async def test_approving_suggested_sub_ledger_keeps_it_as_the_only_source(db, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    dest, ledger = uuid4(), uuid4()
+    item = row(SENDER, direction="in")
+    lookup = AsyncMock(return_value=[{"id": ledger, "account_id": dest, "is_active": True}])
+    monkeypatch.setattr("app.services.category_applies.get_sub_ledgers_by_ids", lookup)
+    suggestion = {"kind": "transfer", "category_id": None, "transfer_reason_id": BETWEEN["id"],
+                  "category_name": BETWEEN["name"], "is_new_category": False, "source": "your_rule",
+                  "merchant_name": None, "other_account_id": dest, "other_sub_ledger_id": ledger}
+    monkeypatch.setattr("app.services.category_applies.build_preview_rows",
+                        lambda rows, **kw: [{"transaction_id": r["id"], "suggestion": suggestion} for r in rows])
+    await run(db, [item], [ApplyGroup(transaction_ids=[item["id"]], use_suggestion=True)])
+    allocation = db["insert_applied_allocations"].await_args.kwargs
+    assert allocation["source_account_id"] is None
+    assert allocation["source_sub_ledger_id"] == ledger
+    assert lookup.await_args.kwargs == {"sub_ledger_ids": [ledger], "user_id": USER}
