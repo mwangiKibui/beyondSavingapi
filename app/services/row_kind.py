@@ -95,6 +95,8 @@ def kind_of_row(row: dict) -> RowKind:
     """allocation_kind for a joined (transaction, allocation, category) row
     with keys direction, handled_as, category_id, category_type,
     category_entry_type, transfer_reason_id."""
+    if row.get("loan_role") == "payout":
+        return "borrowed"
     return allocation_kind(
         direction=row["direction"],
         handled_as=row.get("handled_as"),
@@ -267,7 +269,8 @@ def allocation_kind_sql(*, t: str = "t", a: str = "a", c: str = "c") -> str:
     """allocation_kind as a CASE over transactions {t}, allocations {a} and
     the allocation's category {c} (LEFT JOINed)."""
     return (
-        f"(CASE WHEN {a}.transfer_reason_id IS NOT NULL THEN 'transfer'"
+        f"(CASE WHEN {a}.loan_role = 'payout' THEN 'borrowed'"
+        f" WHEN {a}.transfer_reason_id IS NOT NULL THEN 'transfer'"
         f" WHEN {t}.handled_as = 'saving' THEN 'saving'"
         f" WHEN {t}.handled_as = 'loan' AND {a}.category_id IS NULL THEN 'borrowed'"
         f" WHEN {t}.direction = 'in' AND {c}.type = 'expense' THEN 'refund'"

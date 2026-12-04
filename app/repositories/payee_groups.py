@@ -92,6 +92,7 @@ async def lock_rows_for_apply(
                (SELECT CASE WHEN COUNT(*) = COUNT(al.loan_id) AND COUNT(DISTINCT al.loan_id) = 1
                             THEN MIN(al.loan_id::text)::uuid END FROM allocations al WHERE al.transaction_id=t.id)
                    AS existing_loan_id,
+               EXISTS (SELECT FROM allocations al WHERE al.transaction_id=t.id AND al.apply_id IS NOT NULL) AS has_apply,
                NULL::uuid AS category_id
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id

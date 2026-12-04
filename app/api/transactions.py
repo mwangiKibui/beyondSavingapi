@@ -254,6 +254,7 @@ async def get_transaction_endpoint(
 
 
 class AllocationCreateItem(LoanLink):
+    kind: Literal["borrowed"] | None = None
     category_id: UUID | None = None
     # Transfer-shaped split (ab-134) - exactly one of category_id or
     # transfer_reason_id may be set (both null is the existing reconciled-
@@ -370,6 +371,14 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
                         "or a description - not several"
                     ),
                 )
+
+        for item in body.allocations:
+            if item.kind == "borrowed":
+                if transaction["direction"] != "in" or item.loan_role not in (None, "payout"):
+                    raise AllocationRejected(422, "Borrowed applies only to incoming payouts.")
+                if item.category_id or item.transfer_reason_id or item.refund or item.source_account_id or item.source_sub_ledger_id or item.source_description:
+                    raise AllocationRejected(422, "Borrowed takes no category or transfer details.")
+                item.loan_role = "payout"
 
         linked = [i for i in body.allocations if i.loan_id]
         loans = await owned_loans(pool, user_id, {i.loan_id for i in linked})
@@ -497,7 +506,7 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
             currency=transaction["currency"],
             notes=[item.note for item in body.allocations],
             **({"loan_ids": [i.loan_id for i in body.allocations],
-                "loan_roles": [i.loan_role for i in body.allocations]} if linked else {}),
+                "loan_roles": [i.loan_role for i in body.allocations]} if any(i.loan_role for i in body.allocations) else {}),
         )
 
         for item in body.allocations:
@@ -658,6 +667,8 @@ async def _update_allocation(transaction_id, allocation_id, body, *, user_id, po
         change_loan = "loan_id" in sent or "loan_role" in sent
         loan_id = body.loan_id if change_loan else current.get("loan_id")
         role = body.loan_role if change_loan else current.get("loan_role")
+        if role == "payout" and category_id is not None:
+            raise AllocationRejected(422, "A payout takes no income category.")
         if loan_id and (change_loan or "category_id" in sent):
             loan = (await owned_loans(pool, user_id, {loan_id}))[loan_id]
             validate_link(loan, role, transaction, retained=loan_id == current.get("loan_id"))

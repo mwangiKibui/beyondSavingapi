@@ -177,7 +177,9 @@ async def get_allocations(pool: asyncpg.Pool, *, transaction_id: UUID) -> list[d
     """
     rows = await pool.fetch(
         """
-        SELECT al.id, al.loan_id, al.loan_role,
+        SELECT al.id, al.loan_id,
+               COALESCE(al.loan_role, CASE WHEN t.direction = 'in' AND t.handled_as = 'loan'
+                    AND al.category_id IS NULL AND al.transfer_reason_id IS NULL THEN 'payout' END) AS loan_role,
                COALESCE(al.loan_role IN ('payout','overdraft_repayment'), false) AS excluded_from_income_and_spending,
                al.category_id, c.name AS category_name,
                -- ab-286: money in under an expense category is a refund.
@@ -424,7 +426,9 @@ async def list_transactions(
                 t.id, t.account_id, t.txn_date, t.amount, t.currency, t.direction,
                 t.counterparty, t.description, t.balance_after, t.import_id,
                 t.sub_ledger_id, sl.name AS sub_ledger_name,
-                COALESCE(alloc.category_names, ARRAY[]::text[]) AS category_names,
+                COALESCE(alloc.category_names, ARRAY[]::text[]) ||
+                    CASE WHEN alloc.has_payout OR (t.direction = 'in' AND t.handled_as = 'loan')
+                         THEN ARRAY['Borrowed'] ELSE ARRAY[]::text[] END AS category_names,
                 COALESCE(alloc.transfer_names, ARRAY[]::text[]) AS transfer_names,
                 COALESCE(alloc.has_no_category, false) AND t.handled_as IS NULL AS has_no_category,
                 CASE
@@ -439,7 +443,9 @@ async def list_transactions(
                 SELECT SUM(al.original_amount) AS total,
                        array_agg(DISTINCT c.name ORDER BY c.name) FILTER (WHERE c.name IS NOT NULL) AS category_names,
                        array_agg(DISTINCT tr.name ORDER BY tr.name) FILTER (WHERE tr.name IS NOT NULL) AS transfer_names,
-                       bool_or(al.category_id IS NULL AND al.transfer_reason_id IS NULL) AS has_no_category
+                       bool_or(al.loan_role = 'payout') AS has_payout,
+                       bool_or(al.category_id IS NULL AND al.transfer_reason_id IS NULL
+                               AND al.loan_role IS DISTINCT FROM 'payout') AS has_no_category
                 FROM allocations al
                 LEFT JOIN categories c ON c.id = al.category_id
                 LEFT JOIN transfer_reasons tr ON tr.id = al.transfer_reason_id

@@ -78,8 +78,8 @@ async def get_import_rows(
                         THEN MIN(al.category_id::text)::uuid END AS category_id,
                    CASE WHEN COUNT(al.loan_id) = COUNT(*) AND COUNT(DISTINCT al.loan_id) = 1
                         AND COUNT(DISTINCT al.loan_role) = 1 THEN MIN(al.loan_id::text)::uuid END AS loan_id,
-                   CASE WHEN COUNT(al.loan_id) = COUNT(*) AND COUNT(DISTINCT al.loan_id) = 1
-                        AND COUNT(DISTINCT al.loan_role) = 1 THEN MIN(al.loan_role) END AS loan_role,
+                   CASE WHEN COUNT(al.loan_role) = COUNT(*) AND COUNT(DISTINCT al.loan_role) = 1
+                        THEN MIN(al.loan_role) END AS loan_role,
                    COUNT(DISTINCT al.category_id) AS category_count,
                    bool_or(al.category_id IS NULL) AS has_uncategorised,
                    -- ab-285: filed as a Funds transfer under one reason.
