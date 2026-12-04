@@ -6,7 +6,7 @@ from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
@@ -18,6 +18,7 @@ from app.repositories.money_plans import (
     delete_money_plan_entry,
     get_money_plan,
     list_money_plans,
+    update_money_plan,
     update_money_plan_entry,
 )
 
@@ -29,24 +30,45 @@ Period = Literal["daily", "weekly", "monthly", "annual", "custom"]
 PlanStatus = Literal["draft", "converted", "archived"]
 
 
+def _clean_plan_name(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return value.strip() or None
+
+
+PlanName = Annotated[str | None, AfterValidator(_clean_plan_name)]
+CurrencyCode = Annotated[str, StringConstraints(strip_whitespace=True, to_upper=True, pattern=r"^[A-Za-z]{3}$")]
+
+
 class CreateMoneyPlanRequest(BaseModel):
     # The plan's optional alias, e.g. "November salary".
-    name: str | None = None
+    name: PlanName = None
     period: Period
     starts_at: datetime
     ends_at: datetime
-
-    @field_validator("name")
-    @classmethod
-    def _blank_name_is_none(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return value.strip() or None
 
     @model_validator(mode="after")
     def check_window(self) -> "CreateMoneyPlanRequest":
         if self.ends_at <= self.starts_at:
             raise ValueError("ends_at must be after starts_at")
+        return self
+
+
+class UpdateMoneyPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: PlanName = None
+    period: Period | None = None
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+    currency: CurrencyCode | None = None
+
+    @model_validator(mode="after")
+    def check_changes(self) -> "UpdateMoneyPlanRequest":
+        if not self.model_fields_set:
+            raise ValueError("Provide at least one field to update")
+        for name in self.model_fields_set - {"name"}:
+            if getattr(self, name) is None:
+                raise ValueError(f"{name} cannot be null")
         return self
 
 
@@ -199,6 +221,30 @@ async def list_money_plans_endpoint(
         ) from None
 
     return {"items": plans}
+
+
+@router.patch("/money-plans/{plan_id}", response_model=MoneyPlanResponse)
+async def update_money_plan_endpoint(
+    plan_id: UUID,
+    payload: Annotated[UpdateMoneyPlanRequest, Body(examples=[{"name": "January plan"}])],
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    _require_pool(pool)
+    try:
+        plan = await update_money_plan(
+            pool, user_id=user_id, plan_id=plan_id, changes=payload.model_dump(exclude_unset=True),
+        )
+    except Exception:
+        logger.exception("Unexpected error updating money plan %s", plan_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+    if plan == "not_found":
+        raise HTTPException(status_code=404, detail="Money plan not found")
+    if plan == "not_draft":
+        raise HTTPException(status_code=409, detail="Only draft plans can be updated")
+    if plan == "invalid_window":
+        raise HTTPException(status_code=422, detail="ends_at must be after starts_at")
+    return plan
 
 
 @router.delete("/money-plans/{plan_id}", status_code=status.HTTP_204_NO_CONTENT)
