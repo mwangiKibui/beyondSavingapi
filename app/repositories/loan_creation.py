@@ -11,6 +11,10 @@ class LoanSourceNotFound(Exception):
     """An unavailable lender or linked account, including one owned by another user."""
 
 
+class LoanSectionAlreadyTracked(Exception):
+    """The section is already attached to a tracked loan."""
+
+
 class FulizaAlreadyTracked(Exception):
     """An M-Pesa account can have only one active facility for automatic matching."""
 
@@ -99,6 +103,12 @@ async def create_loan(
                 raise CurrencyMismatch()
             currency = account["currency"]
             linked_account_id = account["id"]
+            # Holding the account lock serializes two tabs tracking the same section.
+            if kind == "loan" and linked_sub_ledger_id and await conn.fetchval(
+                """SELECT EXISTS (SELECT 1 FROM loans WHERE linked_sub_ledger_id = $1 AND kind = 'loan')""",
+                linked_sub_ledger_id,
+            ):
+                raise LoanSectionAlreadyTracked()
             if kind == "overdraft" and provider.strip().lower() in FULIZA_PROVIDERS:
                 await _check_active_fuliza(conn, account)
         else:

@@ -195,6 +195,38 @@ async def get_import_sub_ledgers(pool: asyncpg.Pool, *, import_id: UUID) -> list
     return [dict(row) for row in rows]
 
 
+async def get_untracked_loan_sections(pool: asyncpg.Pool, *, import_id: UUID, user_id: UUID) -> list[dict]:
+    # A parsed multi-section import succeeded only if every selected section was found.
+    # Dedupe can leave rows on an earlier upload. Only prefill when this upload
+    # owns its complete set of rows and its last day has an unambiguous balance.
+    rows = await pool.fetch(
+        """
+        SELECT sl.id AS sub_ledger_id, sl.name, a.provider AS lender, a.currency,
+               latest.balance, latest.txn_date AS balance_date
+        FROM statement_imports si
+        JOIN accounts a ON a.id = si.account_id
+        JOIN statement_import_sub_ledgers sis ON sis.import_id = si.id
+        JOIN sub_ledgers sl ON sl.id = sis.sub_ledger_id AND sl.account_id = a.id
+        LEFT JOIN LATERAL (
+            SELECT t.txn_date, CASE WHEN count(t.balance_after) = count(*)
+                                    AND min(t.balance_after) = max(t.balance_after)
+                                    THEN min(t.balance_after) END AS balance
+            FROM transactions t
+            WHERE t.account_id = a.id AND t.sub_ledger_id = sl.id AND t.source = 'statement'
+              AND t.currency = a.currency AND t.import_id = si.id
+            GROUP BY t.txn_date ORDER BY t.txn_date DESC LIMIT 1
+        ) latest ON si.row_count = (SELECT count(*) FROM transactions t WHERE t.import_id = si.id)
+        WHERE si.id = $1 AND a.user_id = $2 AND si.status = 'parsed' AND a.is_active
+          AND a.account_type NOT IN ('loan', 'overdraft') AND sl.role = 'loan'
+          AND NOT EXISTS (SELECT 1 FROM loans l WHERE l.linked_sub_ledger_id = sl.id
+                          AND l.user_id = a.user_id AND l.kind = 'loan')
+        ORDER BY sl.name, sl.id
+        """,
+        import_id, user_id,
+    )
+    return [dict(row) for row in rows]
+
+
 async def add_import_sub_ledgers(pool: asyncpg.Pool, *, import_id: UUID, sub_ledger_ids: list[UUID]) -> None:
     if not sub_ledger_ids:
         return

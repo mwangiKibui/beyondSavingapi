@@ -13,7 +13,7 @@ from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.security import get_current_user_id
 from app.repositories.loan_creation import (
-    CurrencyMismatch, FulizaAccountMismatch, FulizaAlreadyTracked, LoanSourceNotFound, create_loan, get_loan_terms, save_loan_terms,
+    CurrencyMismatch, FulizaAccountMismatch, FulizaAlreadyTracked, LoanSectionAlreadyTracked, LoanSourceNotFound, create_loan, get_loan_terms, save_loan_terms,
 )
 from app.repositories.loans import final_scheduled_payment_date
 
@@ -140,6 +140,8 @@ async def create_loan_endpoint(
         raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE)
     try:
         return await create_loan(pool, user_id=user_id, **payload.model_dump())
+    except LoanSectionAlreadyTracked:
+        raise HTTPException(status_code=409, detail="You already track a loan from this statement section.") from None
     except FulizaAccountMismatch:
         raise HTTPException(status_code=422, detail="Choose an M-Pesa account for Fuliza.") from None
     except FulizaAlreadyTracked:

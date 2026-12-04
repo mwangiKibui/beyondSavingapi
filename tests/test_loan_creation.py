@@ -41,6 +41,8 @@ class Connection:
         assert "FOR NO KEY UPDATE" in sql and user == self.user_id
 
     async def fetchval(self, sql, *args):
+        if "WHERE linked_sub_ledger_id" in sql:
+            return any(kind == "loan" and values[-1] == args[0] for kind, values in self.writes)
         if "FROM loans l" in sql:
             return self.has_fuliza
         if "FROM institutions" in sql:
@@ -259,3 +261,10 @@ def test_linked_fuliza_requires_mpesa_account(client_db, account_type, provider)
     })
     assert result.status_code == 422
     assert not db.writes
+
+
+def test_second_loan_for_an_already_tracked_section_is_rejected(client_db):
+    client, db = client_db
+    payload = {**BASIC, "linked_sub_ledger_id": str(db.sub_ledger_id)}
+    assert client.post("/loans", json=payload).status_code == 201
+    assert client.post("/loans", json=payload).status_code == 409
