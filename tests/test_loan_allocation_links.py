@@ -90,6 +90,67 @@ async def payment(conn, account, *, direction="out", currency="KES"):
            VALUES($1,5000,$2,$3,CURRENT_DATE,'Bank payment') RETURNING id""", account, direction, currency))
 
 
+async def test_borrowed_splits_remember_type_without_a_loan(loan_client):
+    client, conn, _, loan, cash, _ = loan_client
+    tid = await payment(conn, cash, direction="in")
+    path = f"/transactions/{tid}/allocations"
+    splits = [{"kind": "borrowed", "amount": 1100}, {"amount": 900},
+              {"amount": 2000, "loan_id": loan, "loan_role": "payout"}]
+    result = await client.post(path, json={"allocations": splits})
+    assert result.status_code == 201, result.text
+    allocations = {a["original_amount"]: a for a in result.json()["allocations"]}
+    assert allocations[1100]["loan_role"] == "payout" and allocations[1100]["loan_id"] is None
+    assert not allocations[900]["loan_role"]
+    assert allocations[2000]["loan_role"] == "payout"
+    item = allocations[1100]
+    edit = await client.patch(f"{path}/{item['id']}", json={"note": "first payout"})
+    assert edit.status_code == 200, edit.text
+    assert next(a for a in edit.json()["allocations"] if a["id"] == item["id"])["loan_role"] == "payout"
+    # Only the rest of this mixed credit is income (900 filed + 1000 still open).
+    report = await client.get("/reports", params={"currency": "KES"})
+    assert report.status_code == 200, report.text
+    assert float(report.json()["total_in"]) == 1900
+    today = str(await conn.fetchval("SELECT CURRENT_DATE"))
+    dashboard = await client.get("/dashboard", params={"from": today, "to": today, "currency": "KES"})
+    assert dashboard.status_code == 200, dashboard.text
+    assert float(dashboard.json()["total_in"]) == 1900
+    out = await payment(conn, cash)
+    assert (await client.post(f"/transactions/{out}/allocations", json={"allocations": splits[:1]})).status_code == 422
+
+
+async def test_borrowed_group_replacement_keeps_the_old_decision_if_invalid(loan_client):
+    client, conn, _, loan, cash, _ = loan_client
+    credit = await payment(conn, cash, direction="in")
+    group = {"transaction_ids": [credit], "kind": "borrowed"}
+    saved = await client.post("/category-applies", json={"groups": [group]})
+    assert saved.status_code == 201, saved.text
+    previous = saved.json()["groups"][0]["apply_id"]
+    change = {**group, "replace": True, "previous_apply_id": previous, "loan_role": "payout"}
+    bad = await client.post("/category-applies", json={"groups": [{**change, "loan_id": str(uuid4())}]})
+    assert bad.status_code == 422, bad.text
+    assert str(await conn.fetchval("SELECT apply_id FROM allocations WHERE transaction_id=$1", credit)) == previous
+    linked = await client.post("/category-applies", json={"groups": [{**change, "loan_id": loan}]})
+    assert linked.status_code == 201, linked.text
+    row = (await client.get(f"/transactions/{credit}")).json()["allocations"][0]
+    assert row["loan_id"] == loan and row["loan_role"] == "payout"
+    assert float((await client.get("/loans")).json()["items"][0]["balance"]) == 60000
+
+
+async def test_link_imported_borrowed_rows_without_losing_handling_on_failure(loan_client):
+    client, conn, _, loan, cash, _ = loan_client
+    credit = await payment(conn, cash, direction="in")
+    await conn.execute("UPDATE transactions SET handled_as='loan', handled_reason='Imported payout' WHERE id=$1", credit)
+    historic = (await client.get("/reports", params={"currency": "KES"})).json()
+    assert float(historic["total_in"]) == 0
+    group = {"transaction_ids": [credit], "kind": "borrowed", "replace": True, "loan_role": "payout"}
+    bad = await client.post("/category-applies", json={"groups": [{**group, "loan_id": str(uuid4())}]})
+    assert bad.status_code == 422, bad.text
+    assert await conn.fetchval("SELECT handled_as FROM transactions WHERE id=$1", credit) == "loan"
+    saved = await client.post("/category-applies", json={"groups": [{**group, "loan_id": loan}]})
+    assert saved.status_code == 201, saved.text
+    assert saved.json()["groups"][0]["loan_id"] == loan
+
+
 async def test_manual_repayment_without_link_uses_default_category(loan_client):
     client, conn, _, loan, cash, _ = loan_client
     debit = await payment(conn, cash)
@@ -225,64 +286,3 @@ async def test_plain_split_racing_linked_review_cannot_allocate_twice(monkeypatc
             await conn.execute("DELETE FROM loans_all WHERE user_id=$1", user)
             await conn.execute("DELETE FROM users WHERE id=$1", user)
         await pool.close()
-
-
-async def test_borrowed_splits_remember_type_without_a_loan(loan_client):
-    client, conn, _, loan, cash, _ = loan_client
-    tid = await payment(conn, cash, direction="in")
-    path = f"/transactions/{tid}/allocations"
-    splits = [{"kind": "borrowed", "amount": 1100}, {"amount": 900},
-              {"amount": 2000, "loan_id": loan, "loan_role": "payout"}]
-    result = await client.post(path, json={"allocations": splits})
-    assert result.status_code == 201, result.text
-    allocations = {a["original_amount"]: a for a in result.json()["allocations"]}
-    assert allocations[1100]["loan_role"] == "payout" and allocations[1100]["loan_id"] is None
-    assert not allocations[900]["loan_role"]
-    assert allocations[2000]["loan_role"] == "payout"
-    item = allocations[1100]
-    edit = await client.patch(f"{path}/{item['id']}", json={"note": "first payout"})
-    assert edit.status_code == 200, edit.text
-    assert next(a for a in edit.json()["allocations"] if a["id"] == item["id"])["loan_role"] == "payout"
-    # Only the rest of this mixed credit is income (900 filed + 1000 still open).
-    report = await client.get("/reports", params={"currency": "KES"})
-    assert report.status_code == 200, report.text
-    assert float(report.json()["total_in"]) == 1900
-    today = str(await conn.fetchval("SELECT CURRENT_DATE"))
-    dashboard = await client.get("/dashboard", params={"from": today, "to": today, "currency": "KES"})
-    assert dashboard.status_code == 200, dashboard.text
-    assert float(dashboard.json()["total_in"]) == 1900
-    out = await payment(conn, cash)
-    assert (await client.post(f"/transactions/{out}/allocations", json={"allocations": splits[:1]})).status_code == 422
-
-
-async def test_borrowed_group_replacement_keeps_the_old_decision_if_invalid(loan_client):
-    client, conn, _, loan, cash, _ = loan_client
-    credit = await payment(conn, cash, direction="in")
-    group = {"transaction_ids": [credit], "kind": "borrowed"}
-    saved = await client.post("/category-applies", json={"groups": [group]})
-    assert saved.status_code == 201, saved.text
-    previous = saved.json()["groups"][0]["apply_id"]
-    change = {**group, "replace": True, "previous_apply_id": previous, "loan_role": "payout"}
-    bad = await client.post("/category-applies", json={"groups": [{**change, "loan_id": str(uuid4())}]})
-    assert bad.status_code == 422, bad.text
-    assert str(await conn.fetchval("SELECT apply_id FROM allocations WHERE transaction_id=$1", credit)) == previous
-    linked = await client.post("/category-applies", json={"groups": [{**change, "loan_id": loan}]})
-    assert linked.status_code == 201, linked.text
-    row = (await client.get(f"/transactions/{credit}")).json()["allocations"][0]
-    assert row["loan_id"] == loan and row["loan_role"] == "payout"
-    assert float((await client.get("/loans")).json()["items"][0]["balance"]) == 60000
-
-
-async def test_link_imported_borrowed_rows_without_losing_handling_on_failure(loan_client):
-    client, conn, _, loan, cash, _ = loan_client
-    credit = await payment(conn, cash, direction="in")
-    await conn.execute("UPDATE transactions SET handled_as='loan', handled_reason='Imported payout' WHERE id=$1", credit)
-    historic = (await client.get("/reports", params={"currency": "KES"})).json()
-    assert float(historic["total_in"]) == 0
-    group = {"transaction_ids": [credit], "kind": "borrowed", "replace": True, "loan_role": "payout"}
-    bad = await client.post("/category-applies", json={"groups": [{**group, "loan_id": str(uuid4())}]})
-    assert bad.status_code == 422, bad.text
-    assert await conn.fetchval("SELECT handled_as FROM transactions WHERE id=$1", credit) == "loan"
-    saved = await client.post("/category-applies", json={"groups": [{**group, "loan_id": loan}]})
-    assert saved.status_code == 201, saved.text
-    assert saved.json()["groups"][0]["loan_id"] == loan
