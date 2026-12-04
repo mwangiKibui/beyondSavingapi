@@ -16,7 +16,7 @@ from app.services.statement_files import UnreadableStatementFile, decode_csv
 
 MAX_ROWS = 20_000
 MAX_COLS = 30
-_MONEY_ROLES = {"money_in", "money_out", "signed_amount", "balance"}
+_MONEY_ROLES = {"money_in", "money_out", "signed_amount", "balance", "principal", "interest", "balance_owed"}
 
 
 def _too_many() -> StatementParseError:

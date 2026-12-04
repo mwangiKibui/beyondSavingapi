@@ -251,7 +251,7 @@ async def _save(pool, import_id: UUID, body: LayoutRequest, admin_id: UUID) -> d
     return created
 
 
-@router.post("/statement-imports/{import_id}/layout/check", response_model=LayoutCheckResponse)
+@router.post("/statement-imports/{import_id}/layout/check", response_model=LayoutCheckResponse, response_model_exclude_unset=True)
 async def check_waiting_layout_endpoint(
     import_id: UUID,
     body: LayoutRequest,

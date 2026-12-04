@@ -40,7 +40,8 @@ def test_activity_endpoint(api):
     assert res.status_code == 200
     assert res.json() == {
         "items": [{"transaction_id": str(transaction), "txn_date": "2027-01-10", "description": "Payment",
-                   "direction": "out", "kind": "repayment", "amount": "5000.00", "currency": "KES"}],
+                   "direction": "out", "kind": "repayment", "amount": "5000.00", "currency": "KES",
+                   "principal": None, "interest": None, "balance_owed": None}],
         "total": 4, "interest_paid": None, "projected_end_date": "2027-12-10",
     }
     assert activity.await_args.kwargs == {"user_id": user, "loan_id": loan_id, "limit": 1, "offset": 2}

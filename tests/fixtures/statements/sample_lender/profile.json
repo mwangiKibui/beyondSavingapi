@@ -1,0 +1,16 @@
+{
+  "file_type": "csv",
+  "date_format": "%Y-%m-%d",
+  "currency": "KES",
+  "table": {
+    "column_bounds": "cells",
+    "columns": [
+      {"header": "Date", "role": "date"},
+      {"header": "Description", "role": "description"},
+      {"header": "Reference", "role": "reference"},
+      {"header": "Principal", "role": "principal"},
+      {"header": "Interest", "role": "interest"},
+      {"header": "Balance Owed", "role": "balance_owed"}
+    ]
+  }
+}

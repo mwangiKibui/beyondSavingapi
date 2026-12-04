@@ -84,6 +84,9 @@ class LoanActivityItem(BaseModel):
     kind: Literal["repayment", "overdraft_repayment", "payout", "charge", "statement"]
     amount: Decimal
     currency: str
+    principal: Decimal | None = None
+    interest: Decimal | None = None
+    balance_owed: Decimal | None = None
 
 
 class LoanActivityResponse(BaseModel):

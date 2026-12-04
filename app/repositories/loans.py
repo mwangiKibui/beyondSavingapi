@@ -85,7 +85,7 @@ _LOAN_BALANCES = f"""
     LEFT JOIN accounts cash ON cash.id = l.linked_account_id AND cash.user_id = l.user_id
     LEFT JOIN institutions i ON i.id = l.institution_id
     LEFT JOIN LATERAL (
-        SELECT t.account_id, t.sub_ledger_id, t.txn_date, t.balance_after, si.period_end
+        SELECT t.account_id, t.sub_ledger_id, t.txn_date, t.balance_after, si.period_end, si.loan_closing_balance
         FROM transactions t
         JOIN accounts owner ON owner.id = t.account_id AND owner.user_id = l.user_id
         LEFT JOIN statement_imports si ON si.id = t.import_id
@@ -114,8 +114,12 @@ _LOAN_BALANCES = f"""
         LIMIT 1
     ) anchor ON true
     LEFT JOIN LATERAL (
-        SELECT CASE WHEN anchor.day IS NULL THEN last_row.balance_after ELSE
-            anchor.balance + (SELECT SUM(CASE t.direction WHEN 'in' THEN t.amount ELSE -t.amount END)
+        SELECT CASE WHEN last_row.period_end = last_row.txn_date AND last_row.loan_closing_balance IS NOT NULL
+                    THEN last_row.loan_closing_balance
+                    WHEN anchor.day IS NULL THEN last_row.balance_after ELSE
+            anchor.balance + (SELECT SUM(CASE
+                    WHEN t.loan_principal IS NOT NULL OR t.loan_interest IS NOT NULL THEN -COALESCE(t.loan_principal, 0)
+                    WHEN t.direction = 'in' THEN t.amount ELSE -t.amount END)
                 FROM transactions t WHERE t.account_id = last_row.account_id
                   AND t.sub_ledger_id IS NOT DISTINCT FROM last_row.sub_ledger_id
                   AND t.currency = l.currency AND t.source = 'statement'

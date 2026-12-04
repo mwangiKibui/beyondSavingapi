@@ -19,7 +19,7 @@ _ACTIVITY = rf"""
         SELECT movements.* FROM loan l CROSS JOIN LATERAL ({LOAN_MOVEMENTS}) movements
     ), ledger AS (
         SELECT t.id AS transaction_id, t.txn_date, t.description, t.direction, t.currency, t.amount,
-               t.account_id, t.transfer_group_id,
+               t.account_id, t.transfer_group_id, t.loan_principal, t.loan_interest, t.balance_after,
                lower(a.provider) = 'mentor sacco' AND t.direction = 'out'
                  AND t.description ~* '(^|\s)loan recovery\(int\. paid\M' AS interest_payment,
                CASE WHEN lower(a.provider) = 'mentor sacco' AND t.direction = 'out'
@@ -43,12 +43,18 @@ _ACTIVITY = rf"""
                    AND d.recovery_ref = substring(upper(c.description) FROM '^(ATRC-[0-9]+)\s+LOAN RECOVERY:-'))
         )
     )
-    SELECT stats.total, interest.interest_paid, page.*
+    SELECT stats.total, interest.interest_paid, page.*,
+           detail.loan_principal AS principal, detail.loan_interest AS interest,
+           CASE WHEN detail.loan_principal IS NOT NULL OR detail.loan_interest IS NOT NULL
+                THEN detail.balance_after END AS balance_owed
     FROM (SELECT count(*) AS total FROM activity) stats
-    CROSS JOIN (SELECT sum(amount) FILTER (WHERE interest_payment) AS interest_paid FROM ledger) interest
+    CROSS JOIN (
+        SELECT sum(COALESCE(loan_interest, CASE WHEN interest_payment THEN amount END)) AS interest_paid FROM ledger
+    ) interest
     LEFT JOIN (
         SELECT * FROM activity ORDER BY txn_date DESC, transaction_id DESC, kind LIMIT $3 OFFSET $4
     ) page ON true
+    LEFT JOIN ledger detail ON detail.transaction_id = page.transaction_id
     ORDER BY page.txn_date DESC, page.transaction_id DESC, page.kind
 """
 
@@ -92,5 +98,8 @@ async def get_loan_activity(conn: asyncpg.Connection, *, user_id: UUID, loan_id:
         "total": rows[0]["total"],
         "interest_paid": rows[0]["interest_paid"],
         "projected_end_date": projected_end(loan),
-        "items": [{field: row[field] for field in fields} for row in rows if row["transaction_id"] is not None],
+        "items": [
+            {field: row[field] for field in (*fields, "principal", "interest", "balance_owed")}
+            for row in rows if row["transaction_id"] is not None
+        ],
     }

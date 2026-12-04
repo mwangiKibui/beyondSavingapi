@@ -32,6 +32,7 @@ from app.parsers.base import (
     RunningBalanceMismatch,
     StatementParseError,
     check_balances,
+    derive_opening_balance,
     resolve_leading_tie,
     totals_failures,
 )
@@ -132,6 +133,8 @@ def _amount(text: str, profile: StatementProfile) -> float | None:
         value = Decimal(s)
     except InvalidOperation:
         raise StatementParseError(f"Couldn't read the amount '{text.strip()}'") from None
+    if not value.is_finite() or abs(value) >= 10 ** 16:
+        raise StatementParseError("A statement amount falls outside the supported range")
     value = -value if negative else value
     return round(float(value), 2)
 
@@ -330,6 +333,12 @@ def _hash(row: dict, reference: str | None) -> str:
             f"{row['txn_date'].isoformat()}|{row['amount']:.2f}|{row['direction']}|"
             f"{'' if row['balance_after'] is None else f'{row['balance_after']:.2f}'}|{row['description']}"
         )
+    if "balance_owed" in row:
+        # Lenders may repeat an agreement reference and equal instalments.
+        amounts = "|".join(
+            "" if row[name] is None else f"{row[name]:.2f}" for name in ("principal", "interest", "balance_owed")
+        )
+        key = f"{key}|{row['txn_date'].isoformat()}|{amounts}"
     return hashlib.sha256(key.encode()).hexdigest()
 
 
@@ -342,7 +351,22 @@ def _to_transaction(
     if profile.table.drop_digit_only_lines:
         pieces = [piece for piece in pieces if not piece.strip().isdigit()]
     description = " ".join(p.strip() for p in pieces if p.strip()) or None
-    if forced is not None:
+    components = {}
+    if profile.is_loan:
+        balance = _amount(cells.get("balance_owed", ""), profile)
+        principal = _amount(cells.get("principal", ""), profile)
+        interest = _amount(cells.get("interest", ""), profile)
+        if principal is None and interest is None:
+            raise StatementParseError(f"A loan row on {txn_date} has no principal or interest amount")
+        if balance is None:
+            raise StatementParseError(f"A loan row on {txn_date} has no balance owed")
+        if profile.loan_positive_is == "advance":
+            principal = -principal if principal is not None else None
+            interest = -interest if interest is not None else None
+        payment = round((principal or 0) + (interest or 0), 2)
+        direction, amount = ("out" if payment >= 0 else "in"), abs(payment)
+        components = {"principal": principal, "interest": interest, "balance_owed": balance}
+    elif forced is not None:
         amount, direction = forced  # amounts_from: balance_change
     elif "signed_amount" in {c.role for c in profile.table.columns}:
         value = _amount(cells.get("signed_amount", ""), profile)
@@ -364,7 +388,8 @@ def _to_transaction(
             direction, amount = "out", abs(money_out)
         else:
             return None
-    balance = _amount(cells.get("balance", ""), profile)
+    if not components:
+        balance = _amount(cells.get("balance", ""), profile)
     txn: dict = {
         "txn_date": txn_date,
         "amount": amount,
@@ -373,6 +398,7 @@ def _to_transaction(
         "counterparty": None,
         "description": description,
         "balance_after": balance,
+        **components,
     }
     if profile.dedupe == "description_amount":
         txn["dedupe_hash"] = hashlib.sha256(f"{description}|{amount:.2f}".encode()).hexdigest()
@@ -443,7 +469,8 @@ def _take_line(
         return
     desc = cells.get("description", text)
     if profile.opening_balance.source == "table_row" and _starts(desc, profile.opening_balance.label):
-        state.opening = _amount(cells.get("balance", ""), profile)
+        role = "balance_owed" if profile.is_loan else "balance"
+        state.opening = _amount(cells.get(role, ""), profile)
         _end_page(state)
         return
     if profile.totals.source == "table_row" and _starts(desc, profile.totals.label):
@@ -833,10 +860,7 @@ def read_statement(content: bytes, profile: StatementProfile, *, default_currenc
         keyed = resolve_leading_tie(keyed)
     transactions = [t for _, t in keyed]
     if opening is None and profile.opening_balance.source == "first_row" and transactions:
-        first = transactions[0]
-        if first["balance_after"] is not None:
-            delta = first["amount"] if first["direction"] == "in" else -first["amount"]
-            opening = round(first["balance_after"] - delta, 2)
+        opening, _ = derive_opening_balance(transactions)
     added = 0
     if profile.unlisted_charges and opening is not None:
         transactions, added = _with_unlisted_charges(transactions, opening)

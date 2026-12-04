@@ -77,7 +77,8 @@ DateFormat = Annotated[str, AfterValidator(_date_format)]
 CurrencyCode = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
 
 Role = Literal[
-    "date", "description", "money_in", "money_out", "signed_amount", "balance", "reference", "status", "ignore"
+    "date", "description", "money_in", "money_out", "signed_amount", "balance", "principal", "interest",
+    "balance_owed", "reference", "status", "ignore"
 ]
 
 
@@ -186,6 +187,8 @@ class StatementProfile(_Strict):
     amounts: Amounts = Field(default_factory=Amounts)
     # With a signed amount column: whether a positive amount is money in.
     signed_amount_positive_is: Literal["in", "out"] = "in"
+    # Normalize signed lender components: repayments reduce outstanding principal.
+    loan_positive_is: Literal["repayment", "advance"] = "repayment"
     table: Table
     opening_balance: RowSource = Field(default_factory=RowSource)
     totals: TotalsSource = Field(default_factory=TotalsSource)
@@ -212,6 +215,10 @@ class StatementProfile(_Strict):
     # when the statement's totals include those charges.
     unlisted_charges: bool = False
 
+    @property
+    def is_loan(self) -> bool:
+        return any(c.role == "balance_owed" for c in self.table.columns)
+
     @model_validator(mode="after")
     def _readable_and_checkable(self):
         roles = [c.role for c in self.table.columns]
@@ -223,7 +230,14 @@ class StatementProfile(_Strict):
         if self.table.status_keep and count("status") == 0:
             raise ValueError("status_keep needs a status column")
         signed, ins, outs = count("signed_amount"), count("money_in"), count("money_out")
-        if not ((signed == 1 and ins == outs == 0) or (signed == 0 and ins == outs == 1)):
+        if {"principal", "interest", "balance_owed"}.intersection(roles):
+            if count("principal") != 1 or count("balance_owed") != 1 or count("interest") > 1:
+                raise ValueError("a loan layout needs one principal and one balance owed column, with optional interest")
+            if signed or ins or outs or count("balance"):
+                raise ValueError("loan columns cannot be mixed with cash amount or balance columns")
+            if self.balance_check != "running" or self.totals.source != "none" or self.amounts_from != "columns":
+                raise ValueError("loan layouts check principal against the running balance owed")
+        elif not ((signed == 1 and ins == outs == 0) or (signed == 0 and ins == outs == 1)):
             raise ValueError("use one signed amount column, or one money in and one money out column")
 
         spreadsheet = self.file_type in ("csv", "xlsx")
@@ -252,7 +266,7 @@ class StatementProfile(_Strict):
             raise ValueError("amounts from the balance change need a balance column and the totals check")
         if self.totals.source != "none" and not self.totals.label:
             raise ValueError("a totals row needs a label")
-        if count("balance") == 0 and self.totals.source == "none":
+        if not self.is_loan and count("balance") == 0 and self.totals.source == "none":
             raise ValueError("a profile needs a balance column or a totals row to check against")
         if self.balance_check == "totals" and self.totals.source == "none":
             raise ValueError("a totals check needs a totals row to check against")

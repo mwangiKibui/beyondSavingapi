@@ -366,6 +366,7 @@ async def mark_import_parsed(
     opening_balance: float | None = None,
     opening_balance_date: date | None = None,
     profile_id: UUID | None = None,
+    loan_closing_balance: float | None = None,
 ) -> None:
     """profile_id: the statement profile that read the file (ab-312);
     None when a bespoke parser read it."""
@@ -373,7 +374,7 @@ async def mark_import_parsed(
         """
         UPDATE statement_imports
         SET status = 'parsed', period_start = $1, period_end = $2, row_count = $3,
-            opening_balance = $4, opening_balance_date = $5, profile_id = $7
+            opening_balance = $4, opening_balance_date = $5, profile_id = $7, loan_closing_balance = $8
         WHERE id = $6
         """,
         period_start,
@@ -383,6 +384,7 @@ async def mark_import_parsed(
         opening_balance_date,
         import_id,
         profile_id,
+        loan_closing_balance,
     )
 
 

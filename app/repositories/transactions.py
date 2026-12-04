@@ -51,11 +51,11 @@ async def insert_transactions(
         """
         INSERT INTO transactions (
             account_id, import_id, sub_ledger_id, source, txn_date, amount, currency,
-            direction, counterparty, description, balance_after, dedupe_hash
+            direction, counterparty, description, balance_after, dedupe_hash, loan_principal, loan_interest
         )
         SELECT $1, $2, $3, 'statement', * FROM UNNEST(
             $4::date[], $5::numeric[], $6::text[], $7::text[],
-            $8::text[], $9::text[], $10::numeric[], $11::text[]
+            $8::text[], $9::text[], $10::numeric[], $11::text[], $12::numeric[], $13::numeric[]
         )
         ON CONFLICT (account_id, dedupe_hash) WHERE deleted_at IS NULL DO NOTHING
         RETURNING id
@@ -71,6 +71,8 @@ async def insert_transactions(
         [txn["description"] for txn in transactions],
         [txn["balance_after"] for txn in transactions],
         [txn["dedupe_hash"] for txn in transactions],
+        [txn.get("principal") for txn in transactions],
+        [txn.get("interest") for txn in transactions],
     )
     return len(rows)
 

@@ -83,6 +83,8 @@ async def _write_single_account_import(
     # profile_id only when a stored profile read the file, so the bespoke
     # parsers' writes are exactly what they were before ab-312.
     extra = {"profile_id": profile_id} if profile_id is not None else {}
+    if transactions and "balance_owed" in transactions[-1] and transactions[-1]["txn_date"] == period_end:
+        extra["loan_closing_balance"] = transactions[-1]["balance_owed"]
     await mark_import_parsed(
         pool,
         import_id=import_id,

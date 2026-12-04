@@ -86,7 +86,14 @@ _ROLE_WORDS = [
     ),
     ("signed_amount", {"amount", "transaction amount"}),
 ]
-_SINGLE = {"date", "description", "balance", "reference", "status", "signed_amount", "money_in", "money_out"}
+# Only a complete debt layout suggests lender roles. An ordinary cash
+# statement can also list interest, a rate or an outstanding balance.
+_LOAN_HEADINGS = {
+    "balance_owed": {"balance owed", "outstanding principal", "principal balance", "loan balance", "outstanding balance"},
+    "principal": {"principal", "principal paid", "principal repayment"},
+    "interest": {"interest", "interest paid", "interest payment"},
+}
+_SINGLE = {role for role, _ in _ROLE_WORDS} | _LOAN_HEADINGS.keys()
 
 # Words shown in the wizard's page drawing - page 1 only, at most this many.
 MAX_SNAPSHOT_WORDS = 1500
@@ -122,7 +129,13 @@ def dedupe_roles(roles: list[str]) -> list[str]:
 
 
 def _assign_roles(headings: list[str]) -> list[str]:
-    return dedupe_roles([_role_for(heading) for heading in headings])
+    roles = [_role_for(heading) for heading in headings]
+    if not {"signed_amount", "money_in", "money_out"}.intersection(roles):
+        by_heading = {word: role for role, words in _LOAN_HEADINGS.items() for word in words}
+        candidate = [by_heading.get(normalise(heading), role) for heading, role in zip(headings, roles, strict=True)]
+        if {"principal", "balance_owed"}.issubset(candidate):
+            roles = candidate
+    return dedupe_roles(roles)
 
 
 def _layout_word(text: str) -> str | None:
