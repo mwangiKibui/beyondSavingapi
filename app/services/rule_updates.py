@@ -16,7 +16,6 @@ class TransferPreference:
     transfer_reason_id: UUID
     source_account_id: UUID | None
     source_sub_ledger_id: UUID | None
-    source_description: str | None
 
 
 RuleChoice = UUID | TransferPreference

@@ -527,11 +527,12 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
             elif len(body.allocations) == 1 and first.transfer_reason_id and (
                 first.source_account_id or first.source_sub_ledger_id or effective_source_descriptions[1]
             ):
+                # Keep a free-text counterparty on the allocation only. Named
+                # accounts and sub-ledgers are the destinations saved for reuse.
                 effects.remember[transaction_id] = TransferPreference(
                     transfer_reason_id=first.transfer_reason_id,
                     source_account_id=first.source_account_id,
                     source_sub_ledger_id=first.source_sub_ledger_id,
-                    source_description=effective_source_descriptions[1],
                 )
 
         transaction = await get_transaction(pool, transaction_id=transaction_id, user_id=user_id)

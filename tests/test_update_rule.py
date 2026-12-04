@@ -197,9 +197,9 @@ def transfer_split(amount=1000.0, **source):
 @pytest.mark.parametrize("source, expected", [
     ({"source_account_id": str(SOURCE_ACCOUNT)}, {"source_account_id": SOURCE_ACCOUNT}),
     ({"source_sub_ledger_id": str(SOURCE_LEDGER)}, {"source_sub_ledger_id": SOURCE_LEDGER}),
-    ({"source_description": "  My other wallet  "}, {"source_description": "My other wallet"}),
+    ({"source_description": "  My other wallet  "}, {}),
 ])
-def test_transfer_remembers_its_reason_and_selected_source(client, transfer_setup, source, expected, monkeypatch):
+def test_transfer_remembers_its_reason_and_only_tracked_destinations(client, transfer_setup, source, expected, monkeypatch):
     # Exercise the private writer used by the route. The shared vote and keyword writers are never involved.
     from app.services import rule_updates
 
@@ -215,11 +215,13 @@ def test_transfer_remembers_its_reason_and_selected_source(client, transfer_setu
     assert response.status_code == 201, response.text
     assert response.json()["rule_remembered"] is True
     assert reader.await_args.kwargs == {"transaction_ids": [TRANSACTION_ID], "user_id": transfer_setup["user_id"]}
+    if "source_description" in source:
+        assert transfer_setup["insert_allocations"].await_args.kwargs["source_descriptions"] == ["My other wallet"]
     pref, = writer.await_args.kwargs["preferences"]
     assert pref == {
         "key_kind": "till", "key_value": "6123456", "provider": None, "account_hash": None,
         "direction": "out", "amount": 1000.0, "category_id": None, "transfer_reason_id": REASON,
-        "source_account_id": None, "source_sub_ledger_id": None, "source_description": None, **expected,
+        "source_account_id": None, "source_sub_ledger_id": None, **expected,
     }
 
 
