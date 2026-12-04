@@ -135,6 +135,23 @@ async def get_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) ->
     }
 
 
+async def _locked_plan_status(conn, *, plan_id: UUID, user_id: UUID) -> str | None:
+    # Every entry writer locks its parent first. Concurrent writes to one plan
+    # therefore see the preceding committed edits and the current plan status.
+    return await conn.fetchval(
+        "SELECT status FROM money_plans WHERE id = $1 AND user_id = $2 FOR UPDATE", plan_id, user_id,
+    )
+
+
+async def _category_matches(conn, *, category_id: UUID | None, user_id: UUID, kind: str) -> bool:
+    if category_id is None:
+        return True
+    return await conn.fetchval(
+        "SELECT id FROM categories WHERE id = $1 AND user_id = $2 AND type = $3 FOR SHARE",
+        category_id, user_id, kind,
+    ) is not None
+
+
 async def add_money_plan_entry(
     pool: asyncpg.Pool,
     *,
@@ -149,22 +166,13 @@ async def add_money_plan_entry(
     note: str | None,
 ) -> dict | Literal["not_found", "not_draft", "invalid_category"]:
     async with pool.acquire() as conn, conn.transaction():
-        # Lock the plan before appending so parallel requests get distinct positions
-        # and a concurrent status change or delete cannot invalidate the write.
-        plan_status = await conn.fetchval(
-            "SELECT status FROM money_plans WHERE id = $1 AND user_id = $2 FOR UPDATE", plan_id, user_id,
-        )
+        plan_status = await _locked_plan_status(conn, plan_id=plan_id, user_id=user_id)
         if plan_status is None:
             return "not_found"
         if plan_status != "draft":
             return "not_draft"
-        if category_id is not None:
-            valid_category = await conn.fetchval(
-                "SELECT id FROM categories WHERE id = $1 AND user_id = $2 AND type = $3 FOR SHARE",
-                category_id, user_id, kind,
-            )
-            if valid_category is None:
-                return "invalid_category"
+        if not await _category_matches(conn, category_id=category_id, user_id=user_id, kind=kind):
+            return "invalid_category"
 
         row = await conn.fetchrow(
             f"""
@@ -178,3 +186,56 @@ async def add_money_plan_entry(
         )
         await conn.execute("UPDATE money_plans SET updated_at = clock_timestamp() WHERE id = $1", plan_id)
         return dict(row)
+
+
+async def _editable_entry(conn, *, user_id: UUID, plan_id: UUID, entry_id: UUID) -> dict | Literal["not_found", "not_draft"]:
+    plan_status = await _locked_plan_status(conn, plan_id=plan_id, user_id=user_id)
+    if plan_status is None:
+        return "not_found"
+    row = await conn.fetchrow(
+        f"SELECT {_ENTRY_COLUMNS} FROM money_plan_entries WHERE plan_id = $1 AND id = $2 FOR UPDATE",
+        plan_id, entry_id,
+    )
+    if row is None:
+        return "not_found"
+    if plan_status != "draft":
+        return "not_draft"
+    return dict(row)
+
+
+async def update_money_plan_entry(
+    pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, entry_id: UUID, changes: dict,
+) -> dict | Literal["not_found", "not_draft", "invalid_entry_type", "invalid_category"]:
+    async with pool.acquire() as conn, conn.transaction():
+        entry = await _editable_entry(conn, user_id=user_id, plan_id=plan_id, entry_id=entry_id)
+        if isinstance(entry, str):
+            return entry
+        entry.update(changes)
+        if entry["kind"] == "income" and entry["entry_type"] != "general":
+            return "invalid_entry_type"
+        if not await _category_matches(conn, category_id=entry["category_id"], user_id=user_id, kind=entry["kind"]):
+            return "invalid_category"
+        row = await conn.fetchrow(
+            f"""
+            UPDATE money_plan_entries
+            SET kind=$3, entry_type=$4, label=$5, amount=$6, category_id=$7, expected_date=$8,
+                note=$9, updated_at=clock_timestamp()
+            WHERE plan_id=$1 AND id=$2 RETURNING {_ENTRY_COLUMNS}
+            """,
+            plan_id, entry_id, entry["kind"], entry["entry_type"], entry["label"], entry["amount"],
+            entry["category_id"], entry["expected_date"], entry["note"],
+        )
+        await conn.execute("UPDATE money_plans SET updated_at = clock_timestamp() WHERE id = $1", plan_id)
+        return dict(row)
+
+
+async def delete_money_plan_entry(
+    pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, entry_id: UUID,
+) -> Literal["not_found", "not_draft", "deleted"]:
+    async with pool.acquire() as conn, conn.transaction():
+        entry = await _editable_entry(conn, user_id=user_id, plan_id=plan_id, entry_id=entry_id)
+        if isinstance(entry, str):
+            return entry
+        await conn.execute("DELETE FROM money_plan_entries WHERE plan_id = $1 AND id = $2", plan_id, entry_id)
+        await conn.execute("UPDATE money_plans SET updated_at = clock_timestamp() WHERE id = $1", plan_id)
+        return "deleted"

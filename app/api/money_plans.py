@@ -6,7 +6,7 @@ from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
@@ -15,8 +15,10 @@ from app.repositories.money_plans import (
     add_money_plan_entry,
     create_money_plan,
     delete_draft_money_plan,
+    delete_money_plan_entry,
     get_money_plan,
     list_money_plans,
+    update_money_plan_entry,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,27 +78,52 @@ class MoneyPlanListItem(MoneyPlanResponse):
     summary: MoneyPlanSummary
 
 
+def _entry_label(value: str) -> str:
+    value = value.strip()
+    if not value:
+        raise ValueError("Enter a label for this plan entry")
+    return value
+
+
+EntryKind = Literal["income", "expense"]
+EntryType = Literal["general", "saving", "loan_repayment"]
+EntryLabel = Annotated[str, AfterValidator(_entry_label)]
+EntryAmount = Annotated[Decimal, Field(ge=0, max_digits=18, decimal_places=2)]
+
+
 class CreateMoneyPlanEntryRequest(BaseModel):
-    kind: Literal["income", "expense"]
-    entry_type: Literal["general", "saving", "loan_repayment"] = "general"
-    label: str
-    amount: Decimal = Field(ge=0, max_digits=18, decimal_places=2)
+    kind: EntryKind
+    entry_type: EntryType = "general"
+    label: EntryLabel
+    amount: EntryAmount
     category_id: UUID | None = None
     expected_date: date | None = None
     note: str | None = None
-
-    @field_validator("label")
-    @classmethod
-    def require_label(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("Enter a label for this plan entry")
-        return value
 
     @model_validator(mode="after")
     def check_entry_type(self) -> "CreateMoneyPlanEntryRequest":
         if self.kind == "income" and self.entry_type != "general":
             raise ValueError("Income entries must have entry_type general")
+        return self
+
+
+class UpdateMoneyPlanEntryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: EntryKind | None = None
+    entry_type: EntryType | None = None
+    label: EntryLabel | None = None
+    amount: EntryAmount | None = None
+    category_id: UUID | None = None
+    expected_date: date | None = None
+    note: str | None = None
+
+    @model_validator(mode="after")
+    def check_changes(self) -> "UpdateMoneyPlanEntryRequest":
+        if not self.model_fields_set:
+            raise ValueError("Provide at least one field to update")
+        for name in self.model_fields_set & {"kind", "entry_type", "label", "amount"}:
+            if getattr(self, name) is None:
+                raise ValueError(f"{name} cannot be null")
         return self
 
 
@@ -235,3 +262,53 @@ async def add_money_plan_entry_endpoint(
     if entry == "invalid_category":
         raise HTTPException(status_code=422, detail="Choose one of your categories matching the entry's kind")
     return entry
+
+
+_ENTRY_URL = "/money-plans/{plan_id}/entries/{entry_id}"
+
+
+def _check_entry_target(outcome: dict | str) -> None:
+    if outcome == "not_found":
+        raise HTTPException(status_code=404, detail="Money plan entry not found")
+    if outcome == "not_draft":
+        raise HTTPException(status_code=409, detail="Only draft plan entries can be changed")
+
+
+@router.patch(_ENTRY_URL, response_model=MoneyPlanEntryResponse)
+async def update_money_plan_entry_endpoint(
+    plan_id: UUID,
+    entry_id: UUID,
+    payload: Annotated[UpdateMoneyPlanEntryRequest, Body(examples=[{"amount": "750.00"}])],
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    _require_pool(pool)
+    try:
+        entry = await update_money_plan_entry(
+            pool, user_id=user_id, plan_id=plan_id, entry_id=entry_id, changes=payload.model_dump(exclude_unset=True)
+        )
+    except Exception:
+        logger.exception("Unexpected error updating entry %s in money plan %s", entry_id, plan_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+    _check_entry_target(entry)
+    if entry == "invalid_category":
+        raise HTTPException(status_code=422, detail="Choose one of your categories matching the entry's kind")
+    if entry == "invalid_entry_type":
+        raise HTTPException(status_code=422, detail="Income entries must have entry_type general")
+    return entry
+
+
+@router.delete(_ENTRY_URL, status_code=status.HTTP_204_NO_CONTENT)
+async def delete_money_plan_entry_endpoint(
+    plan_id: UUID,
+    entry_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> None:
+    _require_pool(pool)
+    try:
+        outcome = await delete_money_plan_entry(pool, user_id=user_id, plan_id=plan_id, entry_id=entry_id)
+    except Exception:
+        logger.exception("Unexpected error deleting entry %s in money plan %s", entry_id, plan_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+    _check_entry_target(outcome)
