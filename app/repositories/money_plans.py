@@ -1,4 +1,6 @@
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 import asyncpg
@@ -9,6 +11,9 @@ from app.services.money_plan_summary import summarise_money_plan
 # their column defaults ('draft' and 'KES') on insert - MVP1 is
 # single-currency, the same as budget_plans.
 _PLAN_COLUMNS = "id, name, period, starts_at, ends_at, currency, status, converted_at, created_at, updated_at"
+_ENTRY_COLUMNS = (
+    "id, plan_id, kind, entry_type, label, amount, category_id, expected_date, note, sort_order, created_at, updated_at"
+)
 
 
 async def create_money_plan(
@@ -97,3 +102,79 @@ async def delete_draft_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id:
         "SELECT EXISTS (SELECT 1 FROM money_plans WHERE id = $1 AND user_id = $2)", plan_id, user_id
     )
     return "not_draft" if exists else "not_found"
+
+
+async def get_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) -> dict | None:
+    # Read the plan and its ordered lines from the same snapshot, even when
+    # another request edits the plan between the two queries.
+    async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        plan = await conn.fetchrow(
+            f"SELECT {_PLAN_COLUMNS} FROM money_plans WHERE id = $1 AND user_id = $2", plan_id, user_id
+        )
+        if plan is None:
+            return None
+        rows = await conn.fetch(
+            f"""
+            SELECT {_ENTRY_COLUMNS}
+            FROM money_plan_entries WHERE plan_id = $1
+            ORDER BY sort_order, created_at, id
+            """,
+            plan_id,
+        )
+
+    totals = dict.fromkeys(("income", "spending", "savings", "loan_repayments"), Decimal("0.00"))
+    expense_totals = {"general": "spending", "saving": "savings", "loan_repayment": "loan_repayments"}
+    for row in rows:
+        bucket = "income" if row["kind"] == "income" else expense_totals[row["entry_type"]]
+        totals[bucket] += row["amount"]
+    return {
+        **plan,
+        "entries": [dict(row) for row in rows],
+        "entry_count": len(rows),
+        "summary": summarise_money_plan(**totals),
+    }
+
+
+async def add_money_plan_entry(
+    pool: asyncpg.Pool,
+    *,
+    plan_id: UUID,
+    user_id: UUID,
+    kind: str,
+    entry_type: str,
+    label: str,
+    amount: Decimal,
+    category_id: UUID | None,
+    expected_date: date | None,
+    note: str | None,
+) -> dict | Literal["not_found", "not_draft", "invalid_category"]:
+    async with pool.acquire() as conn, conn.transaction():
+        # Lock the plan before appending so parallel requests get distinct positions
+        # and a concurrent status change or delete cannot invalidate the write.
+        plan_status = await conn.fetchval(
+            "SELECT status FROM money_plans WHERE id = $1 AND user_id = $2 FOR UPDATE", plan_id, user_id,
+        )
+        if plan_status is None:
+            return "not_found"
+        if plan_status != "draft":
+            return "not_draft"
+        if category_id is not None:
+            valid_category = await conn.fetchval(
+                "SELECT id FROM categories WHERE id = $1 AND user_id = $2 AND type = $3 FOR SHARE",
+                category_id, user_id, kind,
+            )
+            if valid_category is None:
+                return "invalid_category"
+
+        row = await conn.fetchrow(
+            f"""
+            INSERT INTO money_plan_entries (plan_id, kind, entry_type, label, amount, category_id, expected_date,
+                                            note, sort_order)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+                    (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM money_plan_entries WHERE plan_id = $1))
+            RETURNING {_ENTRY_COLUMNS}
+            """,
+            plan_id, kind, entry_type, label, amount, category_id, expected_date, note,
+        )
+        await conn.execute("UPDATE money_plans SET updated_at = clock_timestamp() WHERE id = $1", plan_id)
+        return dict(row)
