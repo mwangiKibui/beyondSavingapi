@@ -1,9 +1,28 @@
 """Run against a migrated PostgreSQL database by setting LOANS_TEST_DATABASE_URL."""
+import os
 from datetime import timedelta
 from uuid import uuid4
 
+import asyncpg
+import pytest
+
 from app.repositories.loan_activity import get_loan_activity
 from app.repositories.loans import list_loans
+
+
+@pytest.fixture
+async def loan_db():
+    dsn = os.environ.get("LOANS_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("LOANS_TEST_DATABASE_URL is required for the PostgreSQL loan balance test")
+    conn = await asyncpg.connect(dsn)
+    tx = conn.transaction()
+    await tx.start()
+    try:
+        yield conn
+    finally:
+        await tx.rollback()
+        await conn.close()
 
 
 async def test_opening_balance_is_end_of_day_and_later_statement_wins(loan_db):

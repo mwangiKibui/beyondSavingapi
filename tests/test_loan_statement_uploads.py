@@ -1,6 +1,7 @@
 """Lender identity and layout isolation for loan statement uploads."""
 
 from uuid import uuid4
+from tests.test_loan_opening_balance import loan_db  # noqa: F401
 
 
 async def test_waiting_lender_uploads_resolve_the_owned_ledger_and_directory_lender(loan_db):
