@@ -523,7 +523,7 @@ def test_a_changed_category_is_remembered_for_the_payee(client, fake_user, fake_
     assert response.status_code == 200
     kwargs = remember.await_args.kwargs
     assert kwargs["user_id"] == fake_user
-    assert kwargs["category_by_transaction"] == {TRANSACTION_ID: OTHER_EXPENSE_CATEGORY_ID}
+    assert kwargs["choice_by_transaction"] == {TRANSACTION_ID: OTHER_EXPENSE_CATEGORY_ID}
 
 
 def test_a_note_or_amount_change_remembers_nothing(client, fake_user, fake_pool, remember, monkeypatch):
@@ -583,7 +583,7 @@ def test_a_failure_to_remember_still_saves_the_change(client, fake_user, fake_po
         response = client.patch(ALLOCATION_URL, json={"category_id": str(OTHER_EXPENSE_CATEGORY_ID)})
 
     assert response.status_code == 200
-    assert "remembering categories" in caplog.text
+    assert "remembering payee choices" in caplog.text
 
 
 async def test_an_edited_split_is_no_longer_part_of_its_bulk_apply():

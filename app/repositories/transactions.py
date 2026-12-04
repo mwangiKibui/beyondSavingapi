@@ -336,7 +336,7 @@ async def get_transactions_with_allocated(
     rows = await pool.fetch(
         """
         SELECT
-            t.id, t.txn_date, t.amount, t.currency, t.direction, a.account_type, sl.role AS sub_ledger_role,
+            t.id, t.import_id, t.txn_date, t.amount, t.currency, t.direction, a.account_type, sl.role AS sub_ledger_role,
             COALESCE(alloc.total, 0) AS allocated
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id

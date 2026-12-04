@@ -1,11 +1,6 @@
-"""'Use this from now on' (ab-253): when a user categorises a row later -
-outside the import confirm - and ticks update_rule, the chosen category
-becomes the TOP one remembered for that payee, so the next statement
-suggests it even if another category was used more often before.
+"""Remember an explicit category or funds transfer as a private payee preference."""
 
-Only the user's own memory changes; no shared-list votes are cast here.
-"""
-
+from dataclasses import asdict, dataclass
 from uuid import UUID
 
 import asyncpg
@@ -16,15 +11,26 @@ from app.services.directory_cache import get_directory
 from app.services.merchant_keys import extract_key
 
 
+@dataclass(frozen=True)
+class TransferPreference:
+    transfer_reason_id: UUID
+    source_account_id: UUID | None
+    source_sub_ledger_id: UUID | None
+    source_description: str | None
+
+
+RuleChoice = UUID | TransferPreference
+
+
 def plan_preferred(
-    rows: list[dict], category_by_transaction: dict[UUID, UUID], *, secret: str, directory: Directory
+    rows: list[dict], choice_by_transaction: dict[UUID, RuleChoice], *, secret: str, directory: Directory
 ) -> list[dict]:
     """One preference per (key, account, direction); a key chosen twice in
     one request keeps the last choice. Rows with no key are skipped."""
     plans: dict[tuple, dict] = {}
     for row in rows:
-        category_id = category_by_transaction.get(row["id"])
-        if category_id is None:
+        choice = choice_by_transaction.get(row["id"])
+        if choice is None:
             continue
         key = extract_key(provider=row["provider"], description=row["description"], direction=row["direction"],
                           secret=secret)
@@ -32,21 +38,25 @@ def plan_preferred(
         if rk is None:
             continue
         kind, value, provider = rk
+        if isinstance(choice, TransferPreference):
+            target = {"category_id": None, **asdict(choice)}
+        else:
+            target = {"category_id": choice}
         plans[(kind, value, provider, key.account_hash, row["direction"])] = {
             "key_kind": kind, "key_value": value, "provider": provider, "account_hash": key.account_hash,
-            "direction": row["direction"], "category_id": category_id, "amount": float(row["amount"]),
+            "direction": row["direction"], "amount": float(row["amount"]), **target,
         }
     return list(plans.values())
 
 
 async def remember_preferred(
-    pool: asyncpg.Pool, *, user_id: UUID, category_by_transaction: dict[UUID, UUID], secret: str
+    pool: asyncpg.Pool, *, user_id: UUID, choice_by_transaction: dict[UUID, RuleChoice], secret: str
 ) -> int:
     """Returns how many payees' preferences were set."""
-    if not category_by_transaction:
+    if not choice_by_transaction:
         return 0
-    rows = await get_rows_for_rule_update(pool, transaction_ids=list(category_by_transaction), user_id=user_id)
+    rows = await get_rows_for_rule_update(pool, transaction_ids=list(choice_by_transaction), user_id=user_id)
     directory = await get_directory(pool)
-    plans = plan_preferred(rows, category_by_transaction, secret=secret, directory=directory)
+    plans = plan_preferred(rows, choice_by_transaction, secret=secret, directory=directory)
     await set_preferred_rules(pool, user_id=user_id, preferences=plans)
     return len(plans)
