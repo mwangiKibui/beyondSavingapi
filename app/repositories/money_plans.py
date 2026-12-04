@@ -44,6 +44,39 @@ async def create_money_plan(
     return dict(row)
 
 
+async def update_money_plan(
+    pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, changes: dict,
+) -> dict | Literal["not_found", "not_draft", "invalid_window"]:
+    # Merge against the current row in one UPDATE so concurrent patches preserve
+    # omitted fields. Only the optional name distinguishes an explicit null.
+    try:
+        row = await pool.fetchrow(
+            f"""
+            UPDATE money_plans
+            SET name = CASE WHEN $3 THEN $4 ELSE name END,
+                period = COALESCE($5, period),
+                starts_at = COALESCE($6, starts_at),
+                ends_at = COALESCE($7, ends_at),
+                currency = COALESCE($8, currency),
+                updated_at = clock_timestamp()
+            WHERE id = $1 AND user_id = $2 AND status = 'draft'
+            RETURNING {_PLAN_COLUMNS}
+            """,
+            plan_id, user_id, "name" in changes, changes.get("name"), changes.get("period"),
+            changes.get("starts_at"), changes.get("ends_at"), changes.get("currency"),
+        )
+    except asyncpg.CheckViolationError as exc:
+        if exc.constraint_name == "money_plans_window_order":
+            return "invalid_window"
+        raise
+    if row is not None:
+        return dict(row)
+    exists = await pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM money_plans WHERE id = $1 AND user_id = $2)", plan_id, user_id,
+    )
+    return "not_draft" if exists else "not_found"
+
+
 async def list_money_plans(pool: asyncpg.Pool, *, user_id: UUID, status: str | None) -> list[dict]:
     # One row per plan with its line totals split by type. LEFT JOIN so a
     # plan with no lines yet still appears (all totals 0). Income lines are
