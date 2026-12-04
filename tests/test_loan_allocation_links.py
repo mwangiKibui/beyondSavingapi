@@ -225,3 +225,29 @@ async def test_plain_split_racing_linked_review_cannot_allocate_twice(monkeypatc
             await conn.execute("DELETE FROM loans_all WHERE user_id=$1", user)
             await conn.execute("DELETE FROM users WHERE id=$1", user)
         await pool.close()
+
+
+async def test_zero_fuliza_opening_and_reactivation(loan_client):
+    client, conn, _, _, account, _ = loan_client
+    await conn.execute("UPDATE accounts SET account_type = 'mobile_money', provider = 'M-Pesa' WHERE id = $1", account)
+    as_of = await conn.fetchval("SELECT CURRENT_DATE - 2")
+    terms = {"kind": "overdraft", "lender_other": "Fuliza", "linked_account_id": str(account), "amount": "1000",
+             "tracking_mode": "existing", "opening_balance": "0.00", "opening_balance_date": as_of.isoformat()}
+    first = await client.post("/loans", json=terms)
+    assert first.status_code == 201, first.text
+    facility_id = first.json()["id"]
+    assert first.json()["opening_balance"] == "0.00"
+    assert await conn.fetchval("SELECT count(*) FROM transactions WHERE account_id = $1", account) == 0
+    for days, amount in [(0, 300), (1, 75)]:
+        row = await conn.fetchval(
+            """INSERT INTO transactions(account_id, amount, direction, currency, txn_date)
+               VALUES ($1, $2, 'in', 'KES', $3::date + $4::int) RETURNING id""", account, amount, as_of, days)
+        await conn.execute(
+            """INSERT INTO allocations(transaction_id, loan_id, loan_role, original_amount, original_currency, amount, currency)
+               VALUES ($1, $2, 'payout', $3, 'KES', $3, 'KES')""", row, facility_id, amount)
+    overdraft, = (await client.get("/loans?kind=overdraft")).json()["items"]
+    assert float(overdraft["balance"]) == 75
+    assert (await client.post("/loans", json=terms)).status_code == 409
+    assert (await client.patch(f"/loans/{facility_id}", json={"status": "closed"})).status_code == 200
+    assert (await client.post("/loans", json=terms)).status_code == 201
+    assert (await client.patch(f"/loans/{facility_id}", json={"status": "active"})).status_code == 409

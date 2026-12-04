@@ -13,7 +13,7 @@ from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.security import get_current_user_id
 from app.repositories.loan_creation import (
-    CurrencyMismatch, LoanSourceNotFound, create_loan, get_loan_terms, save_loan_terms,
+    CurrencyMismatch, FulizaAccountMismatch, FulizaAlreadyTracked, LoanSourceNotFound, create_loan, get_loan_terms, save_loan_terms,
 )
 from app.repositories.loans import final_scheduled_payment_date
 
@@ -43,7 +43,7 @@ class OptionalLoanTerms(BaseModel):
     repayment_day_of_month: int | None = Field(default=None, ge=1, le=31)
     repayment_weekday: int | None = Field(default=None, ge=1, le=7)
     repayment_date: date | None = None
-    opening_balance: Money | None = None
+    opening_balance: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=2)
     opening_balance_date: date | None = Field(default=None, description="The opening balance includes activity through this date.")
     next_payment_on: date | None = Field(default=None, description="Anchor date for the first scheduled payment being tracked.")
     payments_remaining: int | None = Field(
@@ -77,6 +77,8 @@ class CreateLoanRequest(OptionalLoanTerms):
         if self.tracking_mode == "existing":
             if self.opening_balance is None or self.opening_balance_date is None:
                 raise ValueError("Enter the opening balance and its date for an existing loan.")
+            if self.kind == "loan" and self.opening_balance == 0:
+                raise ValueError("The opening balance for an existing loan must be greater than zero.")
         elif self.opening_balance is not None or self.opening_balance_date is not None:
             raise ValueError("Opening balances are for loans already underway.")
         if self.next_payment_on and self.repayment_frequency is None:
@@ -138,6 +140,10 @@ async def create_loan_endpoint(
         raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE)
     try:
         return await create_loan(pool, user_id=user_id, **payload.model_dump())
+    except FulizaAccountMismatch:
+        raise HTTPException(status_code=422, detail="Choose an M-Pesa account for Fuliza.") from None
+    except FulizaAlreadyTracked:
+        raise HTTPException(status_code=409, detail="You already track Fuliza on this account.") from None
     except LoanSourceNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except CurrencyMismatch as exc:
@@ -204,6 +210,10 @@ async def update_loan_endpoint(
             if changes:
                 await save_loan_terms(conn, loan_id=loan_id, user_id=user_id, current=current, changes=changes)
             return updated
+    except FulizaAccountMismatch:
+        raise HTTPException(status_code=422, detail="Choose an M-Pesa account for Fuliza.") from None
+    except FulizaAlreadyTracked:
+        raise HTTPException(status_code=409, detail="You already track Fuliza on this account.") from None
     except LoanSourceNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except HTTPException:

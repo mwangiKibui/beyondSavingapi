@@ -11,6 +11,17 @@ class LoanSourceNotFound(Exception):
     """An unavailable lender or linked account, including one owned by another user."""
 
 
+class FulizaAlreadyTracked(Exception):
+    """An M-Pesa account can have only one active facility for automatic matching."""
+
+
+class FulizaAccountMismatch(Exception):
+    """Fuliza activity is available through its linked M-Pesa account."""
+
+
+FULIZA_PROVIDERS = ("fuliza", "fuliza m-pesa", "fuliza mpesa")
+
+
 class CurrencyMismatch(Exception):
     """Linked debt and the account it is read from must use the same currency."""
 
@@ -30,6 +41,23 @@ async def _active_lender(conn: asyncpg.Connection, institution_id: UUID) -> str:
     if name is None:
         raise LoanSourceNotFound("Lender not found.")
     return name
+
+
+async def _check_active_fuliza(conn, account: asyncpg.Record, loan_id: UUID | None = None) -> None:
+    # The caller holds the account's row lock. This subsequent query sees
+    # earlier committed creations and reactivations under READ COMMITTED.
+    if account["account_type"] != "mobile_money" or (account["provider"] or "").strip().lower() not in ("m-pesa", "mpesa"):
+        raise FulizaAccountMismatch()
+    duplicate = await conn.fetchval(
+        """SELECT EXISTS (
+            SELECT 1 FROM loans l LEFT JOIN institutions i ON i.id = l.institution_id
+            WHERE l.linked_account_id = $1 AND l.kind = 'overdraft' AND l.status = 'active'
+              AND l.id IS DISTINCT FROM $2::uuid
+              AND lower(trim(COALESCE(i.name, l.lender_other))) = ANY($3::text[])
+        )""", account["id"], loan_id, FULIZA_PROVIDERS,
+    )
+    if duplicate:
+        raise FulizaAlreadyTracked()
 
 
 def _ledger_nickname(name: str | None, lender: str, currency: str, amount: Decimal) -> str:
@@ -55,13 +83,13 @@ async def create_loan(
         if linked_account_id or linked_sub_ledger_id:
             account = await conn.fetchrow(
                 """
-                SELECT a.id, a.currency FROM accounts a
+                SELECT a.id, a.currency, a.account_type, a.provider FROM accounts a
                 WHERE a.user_id = $1 AND a.is_active AND a.account_type NOT IN ('loan', 'overdraft')
                   AND ($2::uuid IS NULL OR a.id = $2)
                   AND ($3::uuid IS NULL OR EXISTS (
                       SELECT 1 FROM sub_ledgers s WHERE s.account_id = a.id AND s.id = $3 FOR SHARE
                   ))
-                FOR SHARE OF a
+                FOR NO KEY UPDATE OF a
                 """,
                 user_id, linked_account_id, linked_sub_ledger_id,
             )
@@ -71,6 +99,8 @@ async def create_loan(
                 raise CurrencyMismatch()
             currency = account["currency"]
             linked_account_id = account["id"]
+            if kind == "overdraft" and provider.strip().lower() in FULIZA_PROVIDERS:
+                await _check_active_fuliza(conn, account)
         else:
             currency = currency or "KES"
             # Two concurrent loan creations must not claim the same remaining account slot.
@@ -123,6 +153,20 @@ async def save_loan_terms(
     provider = changes.get("lender_other")
     if changes.get("institution_id"):
         provider = await _active_lender(conn, changes["institution_id"])
+    if (current["kind"] == "overdraft" and current["linked_account_id"]
+            and changes.get("status", current["status"]) == "active"
+            and {"status", "institution_id", "lender_other"} & changes.keys()):
+        lender = provider or current["lender_other"]
+        if not lender:
+            lender = await conn.fetchval("SELECT name FROM institutions WHERE id = $1", current["institution_id"])
+        if lender.strip().lower() in FULIZA_PROVIDERS:
+            account = await conn.fetchrow(
+                "SELECT id, account_type, provider FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
+                current["linked_account_id"],
+            )
+            if account is None:
+                raise LoanSourceNotFound("Linked account not found.")
+            await _check_active_fuliza(conn, account, loan_id)
     assignments = ", ".join(f"{field} = ${n}" for n, field in enumerate(changes, start=3))
     await conn.execute(
         f"UPDATE loans SET {assignments}, updated_at = now() WHERE id = $1 AND user_id = $2",
