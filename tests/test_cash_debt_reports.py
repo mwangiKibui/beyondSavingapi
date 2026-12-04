@@ -151,7 +151,7 @@ async def test_new_repayment_posts_cash_and_loan_together(loan_client):
     today = await conn.fetchval("SELECT CURRENT_DATE")
     body = {"repayment_for_loan_id": loan, "transactions": [{
         "direction": "out", "account_id": str(cash), "txn_date": str(today), "amount": 375,
-        "description": "Manual instalment",
+        "description": "Manual instalment", "client_id": str(uuid4()),
     }]}
     saved = await client.post("/transactions/batch", json=body)
     assert saved.status_code == 201, saved.text
@@ -159,6 +159,9 @@ async def test_new_repayment_posts_cash_and_loan_together(loan_client):
     allocation = await conn.fetchrow("SELECT loan_id, loan_role, amount FROM allocations WHERE transaction_id=$1",
                                      saved.json()["items"][0]["id"])
     assert (str(allocation["loan_id"]), allocation["loan_role"], allocation["amount"]) == (loan, "repayment", 375)
-    rejected = await client.post("/transactions/batch", json={**body, "repayment_for_loan_id": str(uuid4())})
+    repeat = await client.post("/transactions/batch", json=body)
+    assert repeat.status_code == 409
+    rejected = await client.post("/transactions/batch", json={**body, "repayment_for_loan_id": str(uuid4()),
+        "transactions": [{**body["transactions"][0], "client_id": str(uuid4())}]})
     assert rejected.status_code == 422
     assert await conn.fetchval("SELECT COUNT(*) FROM transactions WHERE account_id=$1", cash) == 1

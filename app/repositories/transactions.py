@@ -85,22 +85,23 @@ async def insert_manual_transactions(
     currencies: list[str],
     directions: list[str],
     descriptions: list[str | None],
+    client_ids: list[UUID | None] | None = None,
 ) -> list[dict]:
     """Bulk-inserts manual entries (ab-48) - source='manual', with
     import_id, dedupe_hash, and balance_after all NULL per
     beyondSavingdb's own schema comment on the transactions table.
     Unlike insert_transactions' statement path, manual entries are never
-    deduplicated, so there's no ON CONFLICT clause here.
+    deduplicated by content. A supplied draft UUID prevents replaying the same entry.
     """
     rows = await pool.fetch(
         """
         INSERT INTO transactions (
-            account_id, sub_ledger_id, source, txn_date, amount, currency, direction, description
+            id, account_id, sub_ledger_id, source, txn_date, amount, currency, direction, description
         )
-        SELECT account_id, sub_ledger_id, 'manual', txn_date, amount, currency, direction, description
+        SELECT COALESCE(client_id, gen_random_uuid()), account_id, sub_ledger_id, 'manual', txn_date, amount, currency, direction, description
         FROM UNNEST(
-            $1::uuid[], $2::uuid[], $3::date[], $4::numeric[], $5::text[], $6::text[], $7::text[]
-        ) AS t(account_id, sub_ledger_id, txn_date, amount, currency, direction, description)
+            $1::uuid[], $2::uuid[], $3::date[], $4::numeric[], $5::text[], $6::text[], $7::text[], $8::uuid[]
+        ) AS t(account_id, sub_ledger_id, txn_date, amount, currency, direction, description, client_id)
         RETURNING id, account_id, txn_date, amount, currency, direction, counterparty, description,
                   balance_after, import_id, sub_ledger_id
         """,
@@ -111,6 +112,7 @@ async def insert_manual_transactions(
         currencies,
         directions,
         descriptions,
+        client_ids if client_ids is not None else [None] * len(account_ids),
     )
     return [dict(row) for row in rows]
 

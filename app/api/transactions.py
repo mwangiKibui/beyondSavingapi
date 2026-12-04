@@ -1001,6 +1001,7 @@ async def _bulk_allocate(body, *, user_id, pool, effects):
 
 
 class TransactionCreateItem(BaseModel):
+    client_id: UUID | None = None
     account_id: UUID
     sub_ledger_id: UUID | None = None
     txn_date: date
@@ -1103,7 +1104,12 @@ async def create_transactions_endpoint(
         )
         if body.repayment_for_loan_id is not None:
             async with pool.acquire() as conn, conn.transaction():
-                created = await insert_manual_transactions(conn, **manual_rows)
+                try:
+                    created = await insert_manual_transactions(
+                        conn, **manual_rows, client_ids=[item.client_id for item in body.transactions],
+                    )
+                except asyncpg.UniqueViolationError:
+                    raise HTTPException(409, "A repayment was already submitted. Check the loan activity.") from None
                 ids = [*body.existing_repayment_ids, *(row["id"] for row in created)]
                 result = await apply_groups(
                     conn, user_id=user_id, secret=get_settings().suggestion_key_secret,
