@@ -323,9 +323,17 @@ async def apply_groups(
     # Rows handled at import or paired as a transfer leg keep their own
     # ways back ("Not a charge…", Undo).
     replacing = [tid for g in groups if g.replace for tid in g.transaction_ids]
-    if replacing:
-        if any(by_id[t]["handled_as"] or by_id[t]["is_transfer"] for t in replacing):
-            raise AllocationRejected(409, "One or more rows can't be changed here")
+    for g in groups:
+        if not g.replace:
+            continue
+        for tid in g.transaction_ids:
+            row = by_id[tid]
+            # Reopening the old apply verifies its membership below. Automatically
+            # handled loan payouts can also be linked directly from upload review.
+            borrowed = row["handled_as"] == "loan" and row["direction"] == "in"
+            can_refile = borrowed and (g.previous_apply_id or (g.kind == "borrowed" and not row.get("has_apply")))
+            if row["is_transfer"] or (row["handled_as"] and not can_refile):
+                raise AllocationRejected(409, "One or more rows can't be changed here")
     if statement_import is not None:
         in_scope = {
             r["id"]
@@ -347,6 +355,9 @@ async def apply_groups(
                 await reopen_lines(conn, user_id=user_id, apply_id=g.previous_apply_id,
                                    transaction_ids=g.transaction_ids, secret=secret)
         other_ids = [tid for g in groups if g.replace and not g.previous_apply_id for tid in g.transaction_ids]
+        imported_payouts = [tid for tid in other_ids if by_id[tid]["handled_as"] == "loan"]
+        if imported_payouts:
+            await set_rows_handled(conn, transaction_ids=imported_payouts, handled_as=None)
         if other_ids:
             await delete_allocations(conn, transaction_ids=other_ids)
         rows = await lock_rows_for_apply(conn, user_id=user_id, transaction_ids=all_ids)

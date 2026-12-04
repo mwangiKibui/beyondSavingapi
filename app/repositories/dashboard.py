@@ -54,7 +54,9 @@ async def fetch_dashboard_rows(
             -- adds to savings.
             {TRANSACTION_KIND_SQL} AS kind,
             {TRANSACTION_SAVING_SQL} AS saving,
-            {TRANSACTION_REFUND_SQL} AS refund
+            {TRANSACTION_REFUND_SQL} AS refund,
+            (SELECT SUM(payout.original_amount) FROM allocations payout
+             WHERE payout.transaction_id = t.id AND payout.loan_role = 'payout') AS borrowed
         FROM accounts a
         LEFT JOIN transactions t
             ON t.account_id = a.id AND t.txn_date >= $3 AND t.txn_date <= $4
@@ -112,8 +114,9 @@ def build_dashboard(rows: list[dict], *, total_budget: Decimal, currency: str) -
         if row["direction"] == "in":
             # ab-286: the part filed as a refund comes off money out.
             refund = row.get("refund") or ZERO
-            bucket["money_in"] += row["txn_amount"] - refund
-            total_in += row["txn_amount"] - refund
+            income = row["txn_amount"] - refund - (row.get("borrowed") or ZERO)
+            bucket["money_in"] += income
+            total_in += income
             bucket["money_out"] -= refund
             total_out -= refund
         else:

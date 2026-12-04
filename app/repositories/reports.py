@@ -86,7 +86,7 @@ async def fetch_report_rows(pool: asyncpg.Pool, filters: ReportFilters) -> list[
             sl.role AS sub_ledger_role,
             acc.account_type,
             acc.nickname AS account_nickname,
-            a.id AS allocation_id,
+            a.id AS allocation_id, a.loan_role,
             a.category_id,
             c.name AS category_name,
             c.type AS category_type,
@@ -188,7 +188,8 @@ def build_report(rows: list[dict], *, currency: str) -> dict:
             if direction == "in":
                 # ab-286: the part filed as a refund comes off money out.
                 refund = transaction_refund(alloc_rows)
-                total_in += txn_amount - refund
+                payouts = sum((r["alloc_amount"] for r in alloc_rows if r.get("loan_role") == "payout"), ZERO)
+                total_in += txn_amount - refund - payouts
                 total_out -= refund
             else:
                 total_out += txn_amount - saving
@@ -204,7 +205,7 @@ def build_report(rows: list[dict], *, currency: str) -> dict:
             if row_kind == "transfer":
                 continue
             if row["category_id"] is None:
-                if row_kind != "saving":
+                if row_kind not in ("saving", "borrowed"):
                     reconciled_no_category_total += row["alloc_amount"]
                 continue
             bucket = by_category.setdefault(
@@ -316,7 +317,7 @@ async def fetch_account_summary_rows(pool: asyncpg.Pool, *, user_id: UUID, accou
             a.nickname AS account_nickname,
             t.id AS transaction_id,
             t.direction,
-            al.id AS allocation_id,
+            al.id AS allocation_id, al.loan_role,
             al.amount AS alloc_amount,
             al.transfer_reason_id,
             al.category_id,
