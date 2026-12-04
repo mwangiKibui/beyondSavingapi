@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from uuid import UUID
 
+from app.services.row_kind import is_debt_ledger
+
 # expense categories only ever apply to a money-out transaction, income
 # only to money-in (ab-60) - category_id None (reconciled, no category,
 # ab-124) skips the check, since there's no type to compare.
@@ -78,9 +80,10 @@ def alert_groups(plan: AllocationPlan, transactions_by_id: dict[UUID, dict]) -> 
     for txn_id, category_id, amount, currency in zip(
         plan.transaction_ids, plan.category_ids, plan.amounts, plan.currencies
     ):
-        if category_id is None:
+        transaction = transactions_by_id[txn_id]
+        if category_id is None or is_debt_ledger(transaction):
             continue
-        txn_date = transactions_by_id[txn_id].get("txn_date")
+        txn_date = transaction.get("txn_date")
         if txn_date is None:
             continue
         key = (category_id, txn_date, currency)

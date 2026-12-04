@@ -5,7 +5,7 @@ from uuid import UUID
 
 import asyncpg
 
-from app.services.row_kind import ALLOCATION_KIND_SQL, category_spend_sql
+from app.services.row_kind import ALLOCATION_KIND_SQL, CASH_SUB_LEDGER_SQL, DEBT_ACCOUNT_TYPES_SQL, category_spend_sql
 from app.services.budget_state import DEFAULT_NEAR_THRESHOLD, derive_budget_state
 
 logger = logging.getLogger(__name__)
@@ -99,17 +99,20 @@ async def generate_budget_alerts(
             continue  # uncapped - nothing to alert on
 
         consumed_after = await pool.fetchval(
-            """
-            SELECT COALESCE(SUM({CATEGORY_SPEND}), 0)
+            f"""
+            SELECT COALESCE(SUM({category_spend_sql()}), 0)
             FROM allocations a
             JOIN transactions t ON t.id = a.transaction_id
+            JOIN accounts acc ON acc.id = t.account_id
+            LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id
             LEFT JOIN categories c ON c.id = a.category_id
             WHERE a.category_id = $1
               AND a.currency = $2
+              AND acc.account_type NOT IN {DEBT_ACCOUNT_TYPES_SQL} AND {CASH_SUB_LEDGER_SQL}
               AND {ALLOCATION_KIND_SQL} <> 'transfer'
               AND t.txn_date >= $3::date
               AND t.txn_date <= $4::date
-            """.replace("{ALLOCATION_KIND_SQL}", ALLOCATION_KIND_SQL).replace("{CATEGORY_SPEND}", category_spend_sql()),
+            """,
             category_id,
             currency,
             budget["starts_at"],

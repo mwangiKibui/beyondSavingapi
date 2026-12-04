@@ -41,9 +41,16 @@ whole (ab-79), as is a handled loan with no category anywhere."""
 from decimal import Decimal
 from typing import Literal
 
+from app.services import fuliza
 from app.services.sub_ledger_roles import SAVING_ROLES
 
 ZERO = Decimal("0.00")
+# Debt principal moving between a lender and a cash account is neither
+# income nor spending. Ordinary loan instalments and charges still count.
+DEBT_ROLES = ("payout", "overdraft_repayment")
+DEBT_ROLES_SQL = "(" + ", ".join(repr(role) for role in DEBT_ROLES) + ")"
+DEBT_ACCOUNT_TYPES_SQL = "('loan', 'overdraft')"
+CASH_SUB_LEDGER_SQL = "sl.role IS DISTINCT FROM 'loan'"
 
 RowKind = Literal["spending", "income", "saving", "loan_repayment", "borrowed", "transfer", "refund"]
 KINDS: tuple[str, ...] = ("spending", "income", "saving", "loan_repayment", "borrowed", "transfer", "refund")
@@ -95,7 +102,7 @@ def kind_of_row(row: dict) -> RowKind:
     """allocation_kind for a joined (transaction, allocation, category) row
     with keys direction, handled_as, category_id, category_type,
     category_entry_type, transfer_reason_id."""
-    if row.get("loan_role") == "payout":
+    if row.get("loan_role") in DEBT_ROLES:
         return "borrowed"
     return allocation_kind(
         direction=row["direction"],
@@ -111,6 +118,15 @@ def counted_amount(kind: str, amount: Decimal) -> Decimal:
     """An allocation's amount as it counts in its bucket: a refund
     negative (ab-286)."""
     return amount * SIGN[kind]
+
+
+def is_debt_ledger(row: dict) -> bool:
+    return row.get("account_type") in ("loan", "overdraft") or row.get("sub_ledger_role") == "loan"
+
+
+def debt_principal(alloc_rows: list[dict]) -> Decimal:
+    """The explicitly allocated debt portion in the transaction's currency."""
+    return sum((r["original_amount"] for r in alloc_rows if r.get("loan_role") in DEBT_ROLES), ZERO)
 
 
 def transaction_refund(alloc_rows: list[dict]) -> Decimal:
@@ -232,6 +248,28 @@ def transaction_saving(alloc_rows: list[dict]) -> Decimal:
 # --- the same rules in SQL ---------------------------------------------------
 # Each snippet names the aliases it expects.
 
+def effective_handling_sql(t: str = "t") -> str:
+    """An explicit loan split replaces transaction-wide legacy loan handling."""
+    return (
+        f"CASE WHEN {t}.handled_as = 'loan' AND EXISTS (SELECT 1 FROM allocations link"
+        f" WHERE link.transaction_id = {t}.id AND link.loan_role IS NOT NULL)"
+        f" THEN NULL ELSE {t}.handled_as END"
+    )
+
+
+def unhandled_fuliza_principal_sql(account: str) -> str:
+    """Historic M-Pesa imports can predate automatic handling. An explicit
+    allocation, dismissal or transfer pairing takes precedence over the descriptor."""
+    return (
+        f"({account}.account_type = 'mobile_money' AND lower(trim({account}.provider)) IN ('mpesa', 'm-pesa')"
+        " AND t.source = 'statement' AND t.handled_as IS NULL AND NOT t.handling_dismissed"
+        " AND t.transfer_group_id IS NULL"
+        f" AND ((t.direction = 'in' AND t.description ~* '{fuliza.DRAW}')"
+        f" OR (t.direction = 'out' AND t.description ~* '{fuliza.REPAYMENT}'))"
+        " AND NOT EXISTS (SELECT 1 FROM allocations al WHERE al.transaction_id = t.id)) IS TRUE"
+    )
+
+
 # transactions t + its sub-ledger sl (LEFT JOINed).
 HANDLED_SAVING_SQL = (
     "CASE WHEN (t.direction = 'in') = COALESCE(sl.role IN ('locked_saving', 'shares'), false)"
@@ -269,10 +307,10 @@ def allocation_kind_sql(*, t: str = "t", a: str = "a", c: str = "c") -> str:
     """allocation_kind as a CASE over transactions {t}, allocations {a} and
     the allocation's category {c} (LEFT JOINed)."""
     return (
-        f"(CASE WHEN {a}.loan_role = 'payout' THEN 'borrowed'"
+        f"(CASE WHEN {a}.loan_role IN {DEBT_ROLES_SQL} THEN 'borrowed'"
         f" WHEN {a}.transfer_reason_id IS NOT NULL THEN 'transfer'"
         f" WHEN {t}.handled_as = 'saving' THEN 'saving'"
-        f" WHEN {t}.handled_as = 'loan' AND {a}.category_id IS NULL THEN 'borrowed'"
+        f" WHEN {a}.category_id IS NULL AND ({effective_handling_sql(t)}) = 'loan' THEN 'borrowed'"
         f" WHEN {t}.direction = 'in' AND {c}.type = 'expense' THEN 'refund'"
         f" WHEN {t}.direction = 'out' AND {c}.entry_type = 'saving' THEN 'saving'"
         f" WHEN {t}.direction = 'out' AND {c}.entry_type = 'loan_repayment' THEN 'loan_repayment'"
@@ -306,7 +344,9 @@ def spending_amount_sql(*, t: str = "t", a: str = "a", c: str = "c") -> str:
 def category_spend_sql(*, t: str = "t", a: str = "a", c: str = "c") -> str:
     """A category's spend for budgets and alerts: its allocations, refunds
     taken off (ab-286)."""
-    return f"(CASE WHEN {allocation_kind_sql(t=t, a=a, c=c)} = 'refund' THEN -{a}.amount ELSE {a}.amount END)"
+    kind = allocation_kind_sql(t=t, a=a, c=c)
+    return (f"(CASE {kind} WHEN 'borrowed' THEN 0 WHEN 'refund' THEN -{a}.amount"
+            f" ELSE {a}.amount END)")
 # What an allocation adds to savings (t, a, c, sl): a handled-saving row
 # counts the whole transaction, signed; a saving category its amount.
 # A transfer allocation what it moves into or out of savings (ab-293).
@@ -326,7 +366,7 @@ def is_transfer_allocation_sql(a: str = "a") -> str:
 TRANSACTION_KIND_SQL = (
     "(CASE WHEN EXISTS (SELECT 1 FROM allocations al WHERE al.transaction_id = t.id"
     " AND al.transfer_reason_id IS NOT NULL) THEN 'transfer'"
-    " WHEN t.handled_as = 'loan' AND NOT EXISTS (SELECT 1 FROM allocations al"
+    f" WHEN ({effective_handling_sql()}) = 'loan' AND NOT EXISTS (SELECT 1 FROM allocations al"
     " WHERE al.transaction_id = t.id AND al.category_id IS NOT NULL) THEN 'borrowed'"
     " WHEN t.handled_as = 'saving' THEN 'saving'"
     " ELSE 'counted' END)"

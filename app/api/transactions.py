@@ -47,6 +47,7 @@ from app.services.rule_updates import remember_preferred
 from app.services.closed_periods import CLOSED_PERIOD, closed_ids
 from app.repositories import closed_periods as closed_periods_repo
 from app.repositories.category_suggestions import get_user_categories
+from app.services.row_kind import is_debt_ledger
 from app.services.loan_allocations import (
     LoanLink, LoanRole, default_repayment_category, owned_loans, validate_category, validate_link,
 )
@@ -510,7 +511,7 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
         )
 
         for item in body.allocations:
-            if item.category_id is not None and not item.refund:
+            if item.category_id is not None and not item.refund and not is_debt_ledger(transaction):
                 key = (item.category_id, transaction["txn_date"], transaction["currency"])
                 effects.alerts[key] = effects.alerts.get(key, Decimal(0)) + Decimal(str(item.amount))
 
@@ -745,7 +746,7 @@ async def _update_allocation(transaction_id, allocation_id, body, *, user_id, po
             **({"change_loan": True, "loan_id": loan_id, "loan_role": role} if change_loan else {}),
         )
 
-        if category_id is not None and not is_refund:
+        if category_id is not None and not is_refund and not is_debt_ledger(transaction):
             added = Decimal(str(amount)) - (Decimal(0) if category_changed else Decimal(str(current_amount)))
             if added > 0:
                 effects.alerts[category_id, transaction["txn_date"], transaction["currency"]] = added
