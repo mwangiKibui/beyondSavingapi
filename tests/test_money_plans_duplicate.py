@@ -94,6 +94,41 @@ async def test_retries_share_one_draft_but_separate_requests_can_copy_the_same_w
     assert await pool.fetchval("SELECT count(*) FROM money_plans WHERE user_id=$1", owner) == 3
 
 
+async def test_copy_only_includes_selected_entries_in_source_order(planner):
+    client, _, _, _, url = planner
+    entries = []
+    for label, amount in (("Wages", "200"), ("Rent", "100"), ("Bonus", "50")):
+        response = await client.post(url + "/entries", json={
+            "kind": "expense" if label == "Rent" else "income", "label": label, "amount": amount,
+        })
+        assert response.status_code == 201, response.text
+        entries.append(response.json())
+
+    response = await client.post(url + "/duplicate", json={
+        **FEBRUARY, "entry_ids": [entries[2]["id"], entries[0]["id"]],
+    })
+    assert response.status_code == 201, response.text
+    copy = (await client.get("/money-plans/" + response.json()["id"])).json()
+    assert [entry["label"] for entry in copy["entries"]] == ["Wages", "Bonus"]
+    assert copy["summary"]["income"] == "250.00"
+    assert len((await client.get(url)).json()["entries"]) == 3
+
+    empty = await client.post(url + "/duplicate", json={**FEBRUARY, "entry_ids": []})
+    assert empty.status_code == 201, empty.text
+    assert empty.json()["entry_count"] == 0
+
+
+async def test_copy_with_unavailable_entries_does_not_leave_partial_plan(planner):
+    client, pool, owner, _, url = planner
+    entry = await client.post(url + "/entries", json={"kind": "income", "label": "Wages", "amount": "200"})
+    assert entry.status_code == 201, entry.text
+    response = await client.post(url + "/duplicate", json={
+        **FEBRUARY, "entry_ids": [entry.json()["id"], str(uuid4())],
+    })
+    assert response.status_code == 409, response.text
+    assert await pool.fetchval("SELECT count(*) FROM money_plans WHERE user_id=$1", owner) == 1
+
+
 async def test_duplicate_checks_owner_and_window(planner, monkeypatch):
     client, pool, owner, other, url = planner
     assert (await client.post(url + "/duplicate", json={**FEBRUARY, "ends_at": FEBRUARY["starts_at"]})).status_code == 422
@@ -167,3 +202,48 @@ async def test_clearing_copy_name_uses_window_title_and_preserves_source(planner
     assert result.status_code == 201
     assert result.json()["name"] is None
     assert (await client.get(source)).json()["name"] == "January"
+
+
+async def test_copy_selected_alerts_requires_a_matching_copied_expense(planner):
+    client, pool, owner, _, url = planner
+    categories = []
+    entries = []
+    for name in ("Travel", "Food", "Rent"):
+        category = str(await pool.fetchval(
+            "INSERT INTO categories(user_id,type,name) VALUES ($1,'expense',$2) RETURNING id", owner, name,
+        ))
+        categories.append(category)
+        entry = await client.post(url + "/entries", json={
+            "kind": "expense", "label": name, "amount": "35", "category_id": category,
+        })
+        assert entry.status_code == 201
+        entries.append(entry.json()["id"])
+    saved = await client.patch(url, json={
+        "alert_category_ids": categories,
+        "alert_level_templates": {"app": {"80": "Approaching {cap}", "100": "At {cap}"}, "email": {"80": "Near {cap}"}},
+    })
+    assert saved.status_code == 200
+
+    request = {
+        **FEBRUARY, "entry_ids": entries[:2], "request_id": str(uuid4()),
+        "alerts": {"category_ids": [categories[0], categories[2]], "levels": {"app": ["80"]}},
+    }
+    result = await client.post(url + "/duplicate", json=request)
+    assert result.status_code == 201, result.text
+    copied = (await client.get("/money-plans/" + result.json()["id"])).json()
+    assert copied["alert_category_ids"] == [categories[0]]
+    assert copied["alert_level_templates"] == {"app": {"80": "Approaching {cap}"}}
+    retry = await client.post(url + "/duplicate", json=request)
+    assert retry.status_code == 201 and retry.json()["id"] == result.json()["id"]
+
+    empty = await client.post(url + "/duplicate", json={**request, "entry_ids": [], "request_id": str(uuid4())})
+    assert empty.status_code == 201
+    empty_details = (await client.get("/money-plans/" + empty.json()["id"])).json()
+    assert empty_details["alert_category_ids"] == [] and empty_details["alert_level_templates"] == {}
+
+    stale = await client.post(url + "/duplicate", json={
+        **request, "request_id": str(uuid4()),
+        "alerts": {"category_ids": [categories[0]], "levels": {"app": ["90"]}},
+    })
+    assert stale.status_code == 409
+    assert await pool.fetchval("SELECT count(*) FROM money_plans WHERE user_id=$1", owner) == 3
