@@ -185,3 +185,13 @@ async def list_loans(pool: asyncpg.Pool, *, user_id: UUID, kind: str | None, sta
 async def get_loan_summary(conn: asyncpg.Connection, *, user_id: UUID, loan_id: UUID) -> dict | None:
     row = await conn.fetchrow(_LOAN_BALANCES + " AND l.id = $2", user_id, loan_id)
     return summarize_loan(row) if row is not None else None
+
+
+async def get_loan_balances(conn: asyncpg.Connection, *, user_id: UUID, loan_ids: set[UUID]) -> dict[UUID, Decimal]:
+    if not loan_ids:
+        return {}
+    rows = await conn.fetch(
+        "SELECT id, balance FROM (" + _LOAN_BALANCES + " AND l.id = ANY($2::uuid[])) balances",
+        user_id, list(loan_ids),
+    )
+    return {row["id"]: row["balance"] for row in rows}

@@ -3,10 +3,11 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import asyncpg
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
@@ -16,6 +17,7 @@ from app.repositories.money_plans import (
     create_money_plan,
     delete_draft_money_plan,
     delete_money_plan_entry,
+    duplicate_money_plan,
     get_money_plan,
     list_money_plans,
     update_money_plan,
@@ -52,6 +54,22 @@ class CreateMoneyPlanRequest(BaseModel):
         if self.ends_at <= self.starts_at:
             raise ValueError("ends_at must be after starts_at")
         return self
+
+
+def _valid_time_zone(value: str) -> str:
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ValueError("Choose a valid time zone") from None
+    return value
+
+
+class DuplicateMoneyPlanRequest(CreateMoneyPlanRequest):
+    model_config = ConfigDict(extra="forbid")
+    starts_at: AwareDatetime
+    ends_at: AwareDatetime
+    time_zone: Annotated[str, AfterValidator(_valid_time_zone)] = "Africa/Nairobi"
+    request_id: UUID | None = None
 
 
 class UpdateMoneyPlanRequest(BaseModel):
@@ -220,6 +238,24 @@ async def create_money_plan_endpoint(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=GENERIC_ERROR_MESSAGE
         ) from None
 
+    return plan
+
+
+@router.post("/money-plans/{plan_id}/duplicate", response_model=MoneyPlanListItem, status_code=status.HTTP_201_CREATED)
+async def duplicate_money_plan_endpoint(
+    plan_id: UUID,
+    payload: DuplicateMoneyPlanRequest,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    _require_pool(pool)
+    try:
+        plan = await duplicate_money_plan(pool, user_id=user_id, plan_id=plan_id, **payload.model_dump())
+    except Exception:
+        logger.exception("Unexpected error duplicating money plan %s for user %s", plan_id, user_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+    if plan is None:
+        raise HTTPException(status_code=404, detail="Money plan not found")
     return plan
 
 
