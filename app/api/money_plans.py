@@ -80,8 +80,8 @@ class UpdateMoneyPlanRequest(BaseModel):
     ends_at: datetime | None = None
     currency: CurrencyCode | None = None
 
-    category_alerts: bool | None = None
-    overall_alerts: bool | None = None
+    alert_category_ids: list[UUID] | None = None
+    alert_templates: dict[Literal["app", "sms", "email"], Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]] | None = None
     alert_threshold: int | None = Field(default=None, ge=50, le=99)
 
     @model_validator(mode="after")

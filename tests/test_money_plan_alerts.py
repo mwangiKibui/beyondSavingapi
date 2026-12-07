@@ -26,16 +26,19 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
             category = await pool.fetchval("""
                 INSERT INTO categories (user_id,type,name) VALUES ($1,'expense','Groceries') RETURNING id
             """, user)
+            unselected = await pool.fetchval("""
+                INSERT INTO categories (user_id,type,name) VALUES ($1,'expense','Transport') RETURNING id
+            """, user)
             account = await pool.fetchval("""
                 INSERT INTO accounts (user_id,account_type,nickname,account_number)
                 VALUES ($1,'bank','Test',$2) RETURNING id
             """, user, str(uuid4()))
             await pool.execute("""
                 INSERT INTO money_plan_entries(plan_id,kind,label,amount,category_id)
-                VALUES ($1,'expense','Groceries',1000,$2)
-            """, plan, category)
+                VALUES ($1,'expense','Groceries',1000,$2), ($1,'expense','Transport',1000,$3)
+            """, plan, category, unselected)
 
-            async def spend(amount):
+            async def spend(amount, category_id=category):
                 await pool.execute("""
                     WITH tx AS (
                         INSERT INTO transactions(account_id,amount,direction,currency,txn_date)
@@ -43,7 +46,7 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
                     )
                     INSERT INTO allocations(transaction_id,category_id,amount,currency,original_amount,original_currency)
                     SELECT id,$2,$3,'KES',$3,'KES' FROM tx
-                """, account, category, amount)
+                """, account, category_id, amount)
 
             async def notifications():
                 return await pool.fetch(
@@ -55,21 +58,28 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
             await evaluate_plan_alerts(pool)
             assert not await notifications()
             await update_money_plan(pool, user_id=user, plan_id=plan, changes={
-                "category_alerts": True, "overall_alerts": True, "alert_threshold": 75,
+                "alert_category_ids": [category, uuid4()], "alert_threshold": 75,
+                "alert_templates": {"app": "{plan} — {expenses}", "sms": "{expenses}", "email": "{plan}"},
+
             })
             await evaluate_plan_alerts(pool)
             assert not await notifications()
+            await spend(1200, unselected)
             await spend(50)
             await evaluate_plan_alerts(pool)
             await evaluate_plan_alerts(pool)
             alerts = await notifications()
             assert len(alerts) == 1 and alerts[0]["state"] == "near"
             assert "Groceries: KES 750.00 of 1000.00" in alerts[0]["body"]
-            assert "Overall expenses: KES 750.00 of 1000.00" in alerts[0]["body"]
+            assert alerts[0]["body"] == "Test plan — Groceries: KES 750.00 of 1000.00"
+            assert await pool.fetchval("SELECT alert_category_ids FROM money_plans WHERE id=$1", plan) == [category]
+            assert await pool.fetchval("SELECT alert_templates ->> 'email' FROM money_plans WHERE id=$1", plan) == "{plan}"
             await spend(250)
             await evaluate_plan_alerts(pool)
             assert [alert["state"] for alert in await notifications()] == ["near", "at"]
-            await pool.execute("UPDATE money_plans SET status='archived' WHERE id=$1", plan)
+            await update_money_plan(pool, user_id=user, plan_id=plan, changes={
+                "alert_templates": {"sms": "{expenses}", "email": "{plan}"},
+            })
             await spend(100)
             await evaluate_plan_alerts(pool)
             assert len(await notifications()) == 2
