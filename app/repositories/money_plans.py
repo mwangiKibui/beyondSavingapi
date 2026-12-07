@@ -1,11 +1,13 @@
-from datetime import datetime
+from calendar import monthrange
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4, uuid5
+from zoneinfo import ZoneInfo
 
 import asyncpg
 
-from app.repositories.loans import get_loan_summary
+from app.repositories.loans import get_loan_balances, get_loan_summary
 from app.services.money_plan_summary import summarise_money_plan
 
 # Columns every money-plan endpoint returns. status and currency are left to
@@ -53,6 +55,74 @@ async def create_money_plan(
     return dict(row)
 
 
+def _copied_expected_date(
+    scheduled: date | None, source_start: date, target_start: date, last_day: date, *, calendar_months: bool,
+) -> date | None:
+    if scheduled is None:
+        return None
+    if calendar_months and source_start.day == target_start.day:
+        month_delta = (target_start.year - source_start.year) * 12 + target_start.month - source_start.month
+        year, month_index = divmod(scheduled.year * 12 + scheduled.month - 1 + month_delta, 12)
+        shifted = date(year, month_index + 1, min(scheduled.day, monthrange(year, month_index + 1)[1]))
+    else:
+        shifted = target_start + (scheduled - source_start)
+    return min(last_day, max(target_start, shifted))
+
+
+async def duplicate_money_plan(
+    pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, name: str | None, period: str,
+    starts_at: datetime, ends_at: datetime, time_zone: str, request_id: UUID | None, inherit_name: bool,
+) -> dict | None:
+    # Scope retry keys to both owner and source. Concurrent submissions use the same
+    # primary key and ON CONFLICT waits for the first copy to commit or roll back.
+    draft_id = uuid5(user_id, f"duplicate:{plan_id}:{request_id}") if request_id else uuid4()
+    async with pool.acquire() as conn, conn.transaction():
+        # Entry mutations lock the parent FOR UPDATE. The share lock keeps the
+        # source and all its entries together while allowing independent copies.
+        source = await conn.fetchrow(
+            "SELECT name, period, starts_at, currency FROM money_plans WHERE id=$1 AND user_id=$2 FOR SHARE",
+            plan_id, user_id,
+        )
+        if source is None:
+            return None
+        created = await conn.fetchval("""
+            INSERT INTO money_plans(id,user_id,name,period,starts_at,ends_at,currency)
+            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING RETURNING id""",
+            draft_id, user_id, source["name"] if inherit_name else name, period, starts_at, ends_at, source["currency"],
+        )
+        if created:
+            entries = await conn.fetch(
+                f"SELECT {_ENTRY_COLUMNS} FROM money_plan_entries WHERE plan_id=$1 ORDER BY sort_order, created_at, id",
+                plan_id,
+            )
+            balances = await get_loan_balances(
+                conn, user_id=user_id, loan_ids={e["loan_id"] for e in entries if e["loan_id"] is not None},
+            )
+            zone = ZoneInfo(time_zone)
+            source_start = source["starts_at"].astimezone(zone).date()
+            target_start = starts_at.astimezone(zone).date()
+            last_day = (ends_at - timedelta(microseconds=1)).astimezone(zone).date()
+            copies = []
+            for entry in entries:
+                line = dict(entry)
+                line["expected_date"] = _copied_expected_date(
+                    line["expected_date"], source_start, target_start, last_day,
+                    calendar_months=period == source["period"] and period in {"monthly", "annual"},
+                )
+                # Deleted loans retain their historical link and saved snapshot.
+                line["loan_outstanding"] = balances.get(line["loan_id"], line["loan_outstanding"])
+                copies.append((draft_id, *(line[field] for field in _ENTRY_FIELDS), line["sort_order"]))
+            fields = ("plan_id", *_ENTRY_FIELDS, "sort_order")
+            params = ", ".join(f"${i}" for i in range(1, len(fields) + 1))
+            await conn.executemany(
+                f"INSERT INTO money_plan_entries ({', '.join(fields)}, created_at, updated_at) "
+                f"SELECT {params}, stamp, stamp FROM clock_timestamp() AS stamp",
+                copies,
+            )
+        plans = await list_money_plans(conn, user_id=user_id, status=None, plan_id=draft_id)
+        return plans[0]
+
+
 async def update_money_plan(
     pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, changes: dict,
 ) -> dict | Literal["not_found", "not_draft", "invalid_window", "loan_currency_conflict"]:
@@ -93,7 +163,9 @@ async def update_money_plan(
         return dict(row)
 
 
-async def list_money_plans(pool: asyncpg.Pool, *, user_id: UUID, status: str | None) -> list[dict]:
+async def list_money_plans(
+    pool: asyncpg.Pool | asyncpg.Connection, *, user_id: UUID, status: str | None, plan_id: UUID | None = None,
+) -> list[dict]:
     # One row per plan with its line totals split by type. LEFT JOIN so a
     # plan with no lines yet still appears (all totals 0). Income lines are
     # always 'general' (money_plan_entries_income_is_general), so kind alone
@@ -112,11 +184,13 @@ async def list_money_plans(pool: asyncpg.Pool, *, user_id: UUID, status: str | N
         LEFT JOIN money_plan_entries e ON e.plan_id = p.id
         WHERE p.user_id = $1
           AND ($2::text IS NULL OR p.status = $2)
+          AND ($3::uuid IS NULL OR p.id = $3)
         GROUP BY p.id
         ORDER BY p.starts_at DESC, p.created_at DESC
         """,
         user_id,
         status,
+        plan_id,
     )
 
     plans = []
