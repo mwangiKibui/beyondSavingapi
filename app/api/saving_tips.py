@@ -17,12 +17,15 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/saving-tips", tags=["saving tips"])
 
 
+TipSourceType = Literal["article", "video", "regulator", "advisor"]
+
+
 class SavingTip(BaseModel):
     id: UUID
     title: str
     body: str
     contributor: str
-    source_type: Literal["article", "video", "regulator", "advisor"]
+    source_type: TipSourceType
     source_url: str
     reviewed_at: date
 

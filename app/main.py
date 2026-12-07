@@ -13,6 +13,7 @@ from app.api import (
     admin_institutions,
     admin_merchants,
     admin_plans,
+    admin_saving_tips,
     admin_statement_layouts,
     auth,
     budget_plans,
@@ -92,6 +93,7 @@ app.include_router(admin_institutions.router)
 app.include_router(admin_merchants.router)
 app.include_router(admin_keywords.router)
 app.include_router(admin_plans.router)
+app.include_router(admin_saving_tips.router)
 app.include_router(admin_statement_layouts.router)
 app.include_router(budget_plans.router)
 app.include_router(categories.router)
