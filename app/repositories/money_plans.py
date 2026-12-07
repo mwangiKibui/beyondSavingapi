@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import datetime
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
@@ -11,9 +11,17 @@ from app.services.money_plan_summary import summarise_money_plan
 # their column defaults ('draft' and 'KES') on insert - MVP1 is
 # single-currency, the same as budget_plans.
 _PLAN_COLUMNS = "id, name, period, starts_at, ends_at, currency, status, converted_at, created_at, updated_at"
-_ENTRY_COLUMNS = (
-    "id, plan_id, kind, entry_type, label, amount, category_id, expected_date, note, sort_order, created_at, updated_at"
-)
+_INSTITUTION_FIELDS = ("institution_id", "institution_other")
+_SAVING_FIELDS = ("product_name", "account_id")
+_LOAN_FIELDS = ("loan_outstanding", "loan_end_date")
+_DETAIL_FIELDS = (*_INSTITUTION_FIELDS, *_SAVING_FIELDS, *_LOAN_FIELDS)
+_DETAILS_BY_TYPE = {
+    "general": (),
+    "saving": (*_INSTITUTION_FIELDS, *_SAVING_FIELDS),
+    "loan_repayment": (*_INSTITUTION_FIELDS, *_LOAN_FIELDS),
+}
+_ENTRY_FIELDS = ("kind", "entry_type", "label", "amount", "category_id", "expected_date", "note", *_DETAIL_FIELDS)
+_ENTRY_COLUMNS = "id, plan_id, " + ", ".join(_ENTRY_FIELDS) + ", sort_order, created_at, updated_at"
 
 
 async def create_money_plan(
@@ -147,12 +155,15 @@ async def get_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) ->
         if plan is None:
             return None
         rows = await conn.fetch(
-            f"""
-            SELECT {_ENTRY_COLUMNS}
-            FROM money_plan_entries WHERE plan_id = $1
-            ORDER BY sort_order, created_at, id
+            """
+            SELECT e.*, i.name AS institution_name, a.nickname AS account_name
+            FROM money_plan_entries e
+            LEFT JOIN institutions i ON i.id = e.institution_id
+            LEFT JOIN accounts a ON a.id = e.account_id AND a.user_id = $2
+            WHERE e.plan_id = $1
+            ORDER BY e.sort_order, e.created_at, e.id
             """,
-            plan_id,
+            plan_id, user_id,
         )
 
     totals = dict.fromkeys(("income", "spending", "savings", "loan_repayments"), Decimal("0.00"))
@@ -185,37 +196,57 @@ async def _category_matches(conn, *, category_id: UUID | None, user_id: UUID, ki
     ) is not None
 
 
-async def add_money_plan_entry(
-    pool: asyncpg.Pool,
-    *,
-    plan_id: UUID,
-    user_id: UUID,
-    kind: str,
-    entry_type: str,
-    label: str,
-    amount: Decimal,
-    category_id: UUID | None,
-    expected_date: date | None,
-    note: str | None,
-) -> dict | Literal["not_found", "not_draft", "invalid_category"]:
+async def _validate_entry(conn, *, user_id: UUID, entry: dict, previous: dict) -> str | None:
+    if entry["kind"] == "income" and entry["entry_type"] != "general":
+        return "invalid_entry_type"
+    allowed = _DETAILS_BY_TYPE[entry["entry_type"]]
+    if any(entry.get(field) is not None for field in _DETAIL_FIELDS if field not in allowed):
+        return "invalid_details"
+    if entry.get("institution_id") is not None and entry.get("institution_other") is not None:
+        return "conflicting_institution"
+    if not await _category_matches(conn, category_id=entry.get("category_id"), user_id=user_id, kind=entry["kind"]):
+        return "invalid_category"
+
+    institution = entry.get("institution_id")
+    institution_changed = institution != previous.get("institution_id") or entry["entry_type"] != previous.get("entry_type")
+    if institution is not None and institution_changed:
+        ok = await conn.fetchval(
+            """SELECT id FROM institutions WHERE id = $1 AND retired_at IS NULL
+               AND ($2::text <> 'saving' OR type <> 'digital_lender') FOR SHARE""",
+            institution, entry["entry_type"],
+        )
+        if ok is None:
+            return "invalid_institution"
+    account = entry.get("account_id")
+    if account is not None and account != previous.get("account_id"):
+        ok = await conn.fetchval(
+            """SELECT id FROM accounts WHERE id = $1 AND user_id = $2 AND is_active
+               AND account_type NOT IN ('loan', 'overdraft') FOR SHARE""", account, user_id,
+        )
+        if ok is None:
+            return "invalid_account"
+    return None
+
+
+async def add_money_plan_entry(pool: asyncpg.Pool, *, plan_id: UUID, user_id: UUID, **fields) -> dict | str:
     async with pool.acquire() as conn, conn.transaction():
         plan_status = await _locked_plan_status(conn, plan_id=plan_id, user_id=user_id)
         if plan_status is None:
             return "not_found"
         if plan_status != "draft":
             return "not_draft"
-        if not await _category_matches(conn, category_id=category_id, user_id=user_id, kind=kind):
-            return "invalid_category"
-
+        invalid = await _validate_entry(conn, user_id=user_id, entry=fields, previous={})
+        if invalid:
+            return invalid
+        columns = ", ".join(_ENTRY_FIELDS)
+        parameters = ", ".join(f"${i}" for i in range(2, len(_ENTRY_FIELDS) + 2))
         row = await conn.fetchrow(
             f"""
-            INSERT INTO money_plan_entries (plan_id, kind, entry_type, label, amount, category_id, expected_date,
-                                            note, sort_order)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
-                    (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM money_plan_entries WHERE plan_id = $1))
+            INSERT INTO money_plan_entries (plan_id, {columns}, sort_order)
+            VALUES ($1, {parameters}, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM money_plan_entries WHERE plan_id = $1))
             RETURNING {_ENTRY_COLUMNS}
             """,
-            plan_id, kind, entry_type, label, amount, category_id, expected_date, note,
+            plan_id, *(fields.get(name) for name in _ENTRY_FIELDS),
         )
         await conn.execute("UPDATE money_plans SET updated_at = clock_timestamp() WHERE id = $1", plan_id)
         return dict(row)
@@ -238,25 +269,27 @@ async def _editable_entry(conn, *, user_id: UUID, plan_id: UUID, entry_id: UUID)
 
 async def update_money_plan_entry(
     pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, entry_id: UUID, changes: dict,
-) -> dict | Literal["not_found", "not_draft", "invalid_entry_type", "invalid_category"]:
+) -> dict | str:
     async with pool.acquire() as conn, conn.transaction():
         entry = await _editable_entry(conn, user_id=user_id, plan_id=plan_id, entry_id=entry_id)
         if isinstance(entry, str):
             return entry
-        entry.update(changes)
-        if entry["kind"] == "income" and entry["entry_type"] != "general":
-            return "invalid_entry_type"
-        if not await _category_matches(conn, category_id=entry["category_id"], user_id=user_id, kind=entry["kind"]):
-            return "invalid_category"
+        updated = entry | changes
+        if updated["entry_type"] != entry["entry_type"]:
+            # Keep shared information, and discard omitted details specific to the old type.
+            for field in _DETAIL_FIELDS:
+                if field not in _DETAILS_BY_TYPE[updated["entry_type"]] and field not in changes:
+                    updated[field] = None
+        invalid = await _validate_entry(conn, user_id=user_id, entry=updated, previous=entry)
+        if invalid:
+            return invalid
+        assignments = ", ".join(f"{name}=${i}" for i, name in enumerate(_ENTRY_FIELDS, start=3))
         row = await conn.fetchrow(
             f"""
-            UPDATE money_plan_entries
-            SET kind=$3, entry_type=$4, label=$5, amount=$6, category_id=$7, expected_date=$8,
-                note=$9, updated_at=clock_timestamp()
+            UPDATE money_plan_entries SET {assignments}, updated_at=clock_timestamp()
             WHERE plan_id=$1 AND id=$2 RETURNING {_ENTRY_COLUMNS}
             """,
-            plan_id, entry_id, entry["kind"], entry["entry_type"], entry["label"], entry["amount"],
-            entry["category_id"], entry["expected_date"], entry["note"],
+            plan_id, entry_id, *(updated[name] for name in _ENTRY_FIELDS),
         )
         await conn.execute("UPDATE money_plans SET updated_at = clock_timestamp() WHERE id = $1", plan_id)
         return dict(row)

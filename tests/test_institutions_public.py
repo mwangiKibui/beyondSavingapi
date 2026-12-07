@@ -102,3 +102,10 @@ def test_loan_directory_includes_digital_lenders_without_changing_account_picker
     assert lenders.status_code == 200
     assert [item["name"] for item in lenders.json()["items"]] == ["Branch", "Equity Bank"]
     assert [item["name"] for item in client.get("/institutions").json()["items"]] == ["Equity Bank"]
+
+
+def test_saving_directory_includes_pensions_but_excludes_digital_lenders(client, user, pool, list_active):
+    list_active.return_value = [provider("Pension fund", "pension"), provider("Lender", "digital_lender")]
+    response = client.get("/institutions", params={"purpose": "saving"})
+    assert response.status_code == 200
+    assert [item["name"] for item in response.json()["items"]] == ["Pension fund"]
