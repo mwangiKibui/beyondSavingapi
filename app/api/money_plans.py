@@ -66,6 +66,16 @@ def _valid_time_zone(value: str) -> str:
     return value
 
 
+AlertChannel = Literal["app", "sms", "email"]
+AlertLevel = Annotated[str, StringConstraints(pattern=r"^(?:[5-9][0-9]|100|101)$")]
+
+
+class CopyPlanAlerts(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    category_ids: list[UUID]
+    levels: dict[AlertChannel, list[AlertLevel]]
+
+
 class DuplicateMoneyPlanRequest(CreateMoneyPlanRequest):
     model_config = ConfigDict(extra="forbid")
     starts_at: AwareDatetime
@@ -73,10 +83,10 @@ class DuplicateMoneyPlanRequest(CreateMoneyPlanRequest):
     time_zone: Annotated[str, AfterValidator(_valid_time_zone)] = "Africa/Nairobi"
     request_id: UUID | None = None
     entry_ids: list[UUID] | None = None
+    alerts: CopyPlanAlerts | None = None
 
 
 AlertMessage = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
-AlertLevel = Annotated[str, StringConstraints(pattern=r"^(?:[5-9][0-9]|100|101)$")]
 
 
 class UpdateMoneyPlanRequest(BaseModel):
@@ -89,8 +99,8 @@ class UpdateMoneyPlanRequest(BaseModel):
     repeat_after_end: bool | None = None
 
     alert_category_ids: list[UUID] | None = None
-    alert_templates: dict[Literal["app", "sms", "email"], Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]] | None = None
-    alert_level_templates: dict[Literal["app", "sms", "email"], dict[AlertLevel, AlertMessage]] | None = None
+    alert_templates: dict[AlertChannel, Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]] | None = None
+    alert_level_templates: dict[AlertChannel, dict[AlertLevel, AlertMessage]] | None = None
     alert_threshold: int | None = Field(default=None, ge=50, le=99)
 
     @model_validator(mode="after")
@@ -218,6 +228,8 @@ class MoneyPlanEntryDetail(MoneyPlanEntryResponse):
 
 class MoneyPlanDetailResponse(MoneyPlanListItem):
     entries: list[MoneyPlanEntryDetail]
+    alert_category_ids: list[UUID] = Field(default_factory=list)
+    alert_level_templates: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
 class MoneyPlanListResponse(BaseModel):
@@ -272,7 +284,7 @@ async def duplicate_money_plan_endpoint(
         )
     except InvalidCopySelectionError:
         raise HTTPException(
-            status_code=409, detail="Some selected entries have changed. Reopen the copy drawer and try again.",
+            status_code=409, detail="Some selected entries or alerts have changed. Reopen the copy drawer and try again.",
         ) from None
     except Exception:
         logger.exception("Unexpected error duplicating money plan %s for user %s", plan_id, user_id)

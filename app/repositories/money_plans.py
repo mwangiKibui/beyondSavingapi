@@ -18,6 +18,12 @@ _PLAN_COLUMNS = (
     "id, name, period, starts_at, ends_at, currency, status, converted_at, created_at, updated_at, "
     "repeat_after_end, repeat_generated_at"
 )
+_ALERT_COLUMNS = """
+    alert_category_ids, alert_templates::text, alert_level_templates::text,
+    COALESCE(alert_threshold, GREATEST(50, LEAST(99, round(
+        (SELECT near_threshold FROM users WHERE id = $2) * 100
+    )))::int) AS alert_threshold
+"""
 _INSTITUTION_FIELDS = ("institution_id", "institution_other")
 _SAVING_FIELDS = ("product_name", "account_id")
 _LOAN_FIELDS = ("loan_id", "loan_outstanding", "loan_end_date")
@@ -117,10 +123,47 @@ async def _copy_plan_entries(
     )
 
 
+def _plan_alert_messages(plan: asyncpg.Record) -> dict[str, dict[str, str]]:
+    messages = json.loads(plan["alert_level_templates"])
+    if messages:
+        return messages
+    levels = (str(plan["alert_threshold"]), "100", "101")
+    return {channel: dict.fromkeys(levels, message) for channel, message in json.loads(plan["alert_templates"]).items()}
+
+
+async def _copy_plan_alerts(conn: asyncpg.Connection, source: asyncpg.Record, target_id: UUID, selection: dict) -> None:
+    selected_categories = set(selection["category_ids"])
+    source_messages = _plan_alert_messages(source)
+    try:
+        messages = {
+            channel: {level: source_messages[channel][level] for level in levels}
+            for channel, levels in selection["levels"].items() if levels
+        }
+    except KeyError:
+        raise InvalidCopySelectionError from None
+    if not selected_categories.issubset(source["alert_category_ids"]):
+        raise InvalidCopySelectionError
+    if not selected_categories or not messages:
+        return
+
+    await conn.execute("""
+        WITH eligible AS (
+            SELECT category_id FROM money_plan_entries
+            WHERE plan_id = $1 AND kind = 'expense' AND entry_type = 'general' AND category_id = ANY($2::uuid[])
+            GROUP BY category_id HAVING SUM(amount) > 0
+        ), selected AS (
+            SELECT array_agg(category_id ORDER BY category_id) AS category_ids FROM eligible HAVING count(*) > 0
+        )
+        UPDATE money_plans
+        SET alert_category_ids = selected.category_ids, alert_level_templates = $3::jsonb
+        FROM selected WHERE id = $1
+    """, target_id, list(selected_categories), json.dumps(messages))
+
+
 async def duplicate_money_plan(
     pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, name: str | None, period: str,
     starts_at: datetime, ends_at: datetime, time_zone: str, request_id: UUID | None, inherit_name: bool,
-    entry_ids: list[UUID] | None = None, repeat_after_end: bool = False,
+    entry_ids: list[UUID] | None = None, repeat_after_end: bool = False, alerts: dict | None = None,
 ) -> dict | None:
     # Scope retry keys to both owner and source. Concurrent submissions use the same
     # primary key and ON CONFLICT waits for the first copy to commit or roll back.
@@ -129,7 +172,10 @@ async def duplicate_money_plan(
         # Entry mutations lock the parent FOR UPDATE. The share lock keeps the
         # source and all its entries together while allowing independent copies.
         source = await conn.fetchrow(
-            "SELECT name, period, starts_at, currency FROM money_plans WHERE id=$1 AND user_id=$2 FOR SHARE",
+            f"""
+            SELECT name, period, starts_at, currency, {_ALERT_COLUMNS}
+            FROM money_plans WHERE id=$1 AND user_id=$2 FOR SHARE
+            """,
             plan_id, user_id,
         )
         if source is None:
@@ -147,6 +193,8 @@ async def duplicate_money_plan(
                 calendar_months=period == source["period"] and period in {"monthly", "annual"},
                 entry_ids=entry_ids,
             )
+            if alerts is not None:
+                await _copy_plan_alerts(conn, source, draft_id, alerts)
         plans = await list_money_plans(conn, user_id=user_id, status=None, plan_id=draft_id)
         return plans[0]
 
@@ -282,7 +330,10 @@ async def get_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) ->
     # another request edits the plan between the two queries.
     async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
         plan = await conn.fetchrow(
-            f"SELECT {_PLAN_COLUMNS} FROM money_plans WHERE id = $1 AND user_id = $2", plan_id, user_id
+            f"""
+            SELECT {_PLAN_COLUMNS}, {_ALERT_COLUMNS}
+            FROM money_plans WHERE id = $1 AND user_id = $2
+            """, plan_id, user_id,
         )
         if plan is None:
             return None
@@ -308,6 +359,7 @@ async def get_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) ->
         totals[bucket] += row["amount"]
     return {
         **plan,
+        "alert_level_templates": _plan_alert_messages(plan),
         "entries": [dict(row) for row in rows],
         "entry_count": len(rows),
         "summary": summarise_money_plan(**totals),

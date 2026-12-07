@@ -4,7 +4,7 @@ from uuid import uuid4
 import asyncpg
 import pytest
 
-from app.repositories.money_plans import update_money_plan
+from app.repositories.money_plans import get_money_plan, update_money_plan
 from app.services.money_plan_alerts import evaluate_plan_alerts
 
 
@@ -74,6 +74,8 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
             assert alerts[0]["body"] == "Test plan — Groceries: KES 750.00 of 1000.00"
             assert await pool.fetchval("SELECT alert_category_ids FROM money_plans WHERE id=$1", plan) == [category]
             assert await pool.fetchval("SELECT alert_templates ->> 'email' FROM money_plans WHERE id=$1", plan) == "{plan}"
+            legacy_detail = await get_money_plan(pool, user_id=user, plan_id=plan)
+            assert legacy_detail["alert_level_templates"]["email"] == dict.fromkeys(("75", "100", "101"), "{plan}")
             await update_money_plan(pool, user_id=user, plan_id=plan, changes={
                 "alert_level_templates": {"app": {
                     "75": "Spent {spent} on {category} of {cap}",
@@ -81,6 +83,10 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
                     "101": "Over {category}: {spent} of {cap}",
                 }},
             })
+            detail = await get_money_plan(pool, user_id=user, plan_id=plan)
+            assert detail["alert_category_ids"] == [category]
+            assert set(detail["alert_level_templates"]) == {"app"}
+            assert detail["alert_level_templates"]["app"]["100"] == "Reached {category}: {spent} of {cap}"
             await spend(250)
             await evaluate_plan_alerts(pool)
             alerts = await notifications()

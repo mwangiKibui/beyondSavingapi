@@ -93,7 +93,9 @@ async def test_rename_preserves_omitted_fields_and_accepts_explicit_null(draft):
     metadata = response.json()
     assert metadata["name"] == "New job"
     assert metadata["updated_at"] > original["updated_at"]
-    assert metadata.keys() == original.keys() - {"entries", "summary", "entry_count"}
+    assert metadata.keys() == original.keys() - {
+        "entries", "summary", "entry_count", "alert_category_ids", "alert_level_templates",
+    }
     for key in metadata.keys() - {"name", "updated_at"}:
         assert metadata[key] == original[key]
     assert (await http.patch(url, json={"name": None})).json()["name"] is None
