@@ -94,6 +94,41 @@ async def test_retries_share_one_draft_but_separate_requests_can_copy_the_same_w
     assert await pool.fetchval("SELECT count(*) FROM money_plans WHERE user_id=$1", owner) == 3
 
 
+async def test_copy_only_includes_selected_entries_in_source_order(planner):
+    client, _, _, _, url = planner
+    entries = []
+    for label, amount in (("Wages", "200"), ("Rent", "100"), ("Bonus", "50")):
+        response = await client.post(url + "/entries", json={
+            "kind": "expense" if label == "Rent" else "income", "label": label, "amount": amount,
+        })
+        assert response.status_code == 201, response.text
+        entries.append(response.json())
+
+    response = await client.post(url + "/duplicate", json={
+        **FEBRUARY, "entry_ids": [entries[2]["id"], entries[0]["id"]],
+    })
+    assert response.status_code == 201, response.text
+    copy = (await client.get("/money-plans/" + response.json()["id"])).json()
+    assert [entry["label"] for entry in copy["entries"]] == ["Wages", "Bonus"]
+    assert copy["summary"]["income"] == "250.00"
+    assert len((await client.get(url)).json()["entries"]) == 3
+
+    empty = await client.post(url + "/duplicate", json={**FEBRUARY, "entry_ids": []})
+    assert empty.status_code == 201, empty.text
+    assert empty.json()["entry_count"] == 0
+
+
+async def test_copy_with_unavailable_entries_does_not_leave_partial_plan(planner):
+    client, pool, owner, _, url = planner
+    entry = await client.post(url + "/entries", json={"kind": "income", "label": "Wages", "amount": "200"})
+    assert entry.status_code == 201, entry.text
+    response = await client.post(url + "/duplicate", json={
+        **FEBRUARY, "entry_ids": [entry.json()["id"], str(uuid4())],
+    })
+    assert response.status_code == 409, response.text
+    assert await pool.fetchval("SELECT count(*) FROM money_plans WHERE user_id=$1", owner) == 1
+
+
 async def test_duplicate_checks_owner_and_window(planner, monkeypatch):
     client, pool, owner, other, url = planner
     assert (await client.post(url + "/duplicate", json={**FEBRUARY, "ends_at": FEBRUARY["starts_at"]})).status_code == 422

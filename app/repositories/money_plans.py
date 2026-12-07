@@ -14,7 +14,10 @@ from app.services.money_plan_summary import summarise_money_plan
 # Columns every money-plan endpoint returns. status and currency are left to
 # their column defaults ('draft' and 'KES') on insert - MVP1 is
 # single-currency, the same as budget_plans.
-_PLAN_COLUMNS = "id, name, period, starts_at, ends_at, currency, status, converted_at, created_at, updated_at"
+_PLAN_COLUMNS = (
+    "id, name, period, starts_at, ends_at, currency, status, converted_at, created_at, updated_at, "
+    "repeat_after_end, repeat_generated_at"
+)
 _INSTITUTION_FIELDS = ("institution_id", "institution_other")
 _SAVING_FIELDS = ("product_name", "account_id")
 _LOAN_FIELDS = ("loan_id", "loan_outstanding", "loan_end_date")
@@ -36,6 +39,7 @@ async def create_money_plan(
     period: str,
     starts_at: datetime,
     ends_at: datetime,
+    repeat_after_end: bool = False,
 ) -> dict:
     # Unlike budget_plans, overlapping windows are allowed: a money plan is a
     # sketch, and drafting two versions of the same month side by side is
@@ -43,8 +47,8 @@ async def create_money_plan(
     # converted into a budget plan (ab-238).
     row = await pool.fetchrow(
         f"""
-        INSERT INTO money_plans (user_id, name, period, starts_at, ends_at)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO money_plans (user_id, name, period, starts_at, ends_at, repeat_after_end)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING {_PLAN_COLUMNS}
         """,
         user_id,
@@ -52,6 +56,7 @@ async def create_money_plan(
         period,
         starts_at,
         ends_at,
+        repeat_after_end,
     )
     return dict(row)
 
@@ -70,9 +75,52 @@ def _copied_expected_date(
     return min(last_day, max(target_start, shifted))
 
 
+class InvalidCopySelectionError(Exception):
+    """A selected entry is no longer part of the source plan."""
+
+
+async def _copy_plan_entries(
+    conn: asyncpg.Connection, *, user_id: UUID, source_plan_id: UUID, target_plan_id: UUID,
+    source_starts_at: datetime, starts_at: datetime, ends_at: datetime, time_zone: str,
+    calendar_months: bool, entry_ids: list[UUID] | None = None,
+) -> None:
+    entries = await conn.fetch(
+        f"SELECT {_ENTRY_COLUMNS} FROM money_plan_entries WHERE plan_id=$1 "
+        "AND ($2::uuid[] IS NULL OR id=ANY($2)) ORDER BY sort_order, created_at, id",
+        source_plan_id, entry_ids,
+    )
+    if entry_ids is not None and len(entries) != len(set(entry_ids)):
+        raise InvalidCopySelectionError
+
+    balances = await get_loan_balances(
+        conn, user_id=user_id, loan_ids={e["loan_id"] for e in entries if e["loan_id"] is not None},
+    )
+    zone = ZoneInfo(time_zone)
+    source_start = source_starts_at.astimezone(zone).date()
+    target_start = starts_at.astimezone(zone).date()
+    last_day = (ends_at - timedelta(microseconds=1)).astimezone(zone).date()
+    copies = []
+    for entry in entries:
+        line = dict(entry)
+        line["expected_date"] = _copied_expected_date(
+            line["expected_date"], source_start, target_start, last_day, calendar_months=calendar_months,
+        )
+        # Deleted loans retain their historical link and saved snapshot.
+        line["loan_outstanding"] = balances.get(line["loan_id"], line["loan_outstanding"])
+        copies.append((target_plan_id, *(line[field] for field in _ENTRY_FIELDS), line["sort_order"]))
+    fields = ("plan_id", *_ENTRY_FIELDS, "sort_order")
+    params = ", ".join(f"${i}" for i in range(1, len(fields) + 1))
+    await conn.executemany(
+        f"INSERT INTO money_plan_entries ({', '.join(fields)}, created_at, updated_at) "
+        f"SELECT {params}, stamp, stamp FROM clock_timestamp() AS stamp",
+        copies,
+    )
+
+
 async def duplicate_money_plan(
     pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, name: str | None, period: str,
     starts_at: datetime, ends_at: datetime, time_zone: str, request_id: UUID | None, inherit_name: bool,
+    entry_ids: list[UUID] | None = None, repeat_after_end: bool = False,
 ) -> dict | None:
     # Scope retry keys to both owner and source. Concurrent submissions use the same
     # primary key and ON CONFLICT waits for the first copy to commit or roll back.
@@ -87,38 +135,17 @@ async def duplicate_money_plan(
         if source is None:
             return None
         created = await conn.fetchval("""
-            INSERT INTO money_plans(id,user_id,name,period,starts_at,ends_at,currency)
-            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING RETURNING id""",
-            draft_id, user_id, source["name"] if inherit_name else name, period, starts_at, ends_at, source["currency"],
+            INSERT INTO money_plans(id,user_id,name,period,starts_at,ends_at,currency,repeat_after_end)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING RETURNING id""",
+            draft_id, user_id, source["name"] if inherit_name else name, period, starts_at, ends_at,
+            source["currency"], repeat_after_end,
         )
         if created:
-            entries = await conn.fetch(
-                f"SELECT {_ENTRY_COLUMNS} FROM money_plan_entries WHERE plan_id=$1 ORDER BY sort_order, created_at, id",
-                plan_id,
-            )
-            balances = await get_loan_balances(
-                conn, user_id=user_id, loan_ids={e["loan_id"] for e in entries if e["loan_id"] is not None},
-            )
-            zone = ZoneInfo(time_zone)
-            source_start = source["starts_at"].astimezone(zone).date()
-            target_start = starts_at.astimezone(zone).date()
-            last_day = (ends_at - timedelta(microseconds=1)).astimezone(zone).date()
-            copies = []
-            for entry in entries:
-                line = dict(entry)
-                line["expected_date"] = _copied_expected_date(
-                    line["expected_date"], source_start, target_start, last_day,
-                    calendar_months=period == source["period"] and period in {"monthly", "annual"},
-                )
-                # Deleted loans retain their historical link and saved snapshot.
-                line["loan_outstanding"] = balances.get(line["loan_id"], line["loan_outstanding"])
-                copies.append((draft_id, *(line[field] for field in _ENTRY_FIELDS), line["sort_order"]))
-            fields = ("plan_id", *_ENTRY_FIELDS, "sort_order")
-            params = ", ".join(f"${i}" for i in range(1, len(fields) + 1))
-            await conn.executemany(
-                f"INSERT INTO money_plan_entries ({', '.join(fields)}, created_at, updated_at) "
-                f"SELECT {params}, stamp, stamp FROM clock_timestamp() AS stamp",
-                copies,
+            await _copy_plan_entries(
+                conn, user_id=user_id, source_plan_id=plan_id, target_plan_id=draft_id,
+                source_starts_at=source["starts_at"], starts_at=starts_at, ends_at=ends_at, time_zone=time_zone,
+                calendar_months=period == source["period"] and period in {"monthly", "annual"},
+                entry_ids=entry_ids,
             )
         plans = await list_money_plans(conn, user_id=user_id, status=None, plan_id=draft_id)
         return plans[0]
@@ -140,7 +167,8 @@ async def update_money_plan(
         status = await _locked_plan_status(conn, user_id=user_id, plan_id=plan_id)
         if status is None:
             return "not_found"
-        if status != "draft":
+        repeat_only = changes.keys() == {"repeat_after_end"}
+        if status != "draft" and not (status == "converted" and repeat_only):
             return "not_draft"
         if "currency" in changes and await conn.fetchval(
             """SELECT EXISTS (
@@ -167,15 +195,16 @@ async def update_money_plan(
                     alert_templates = COALESCE($10::jsonb, alert_templates),
                     alert_threshold = CASE WHEN $11 THEN $12 ELSE alert_threshold END,
                     alert_level_templates = COALESCE($13::jsonb, alert_level_templates),
+                    repeat_after_end = COALESCE($14, repeat_after_end),
                     updated_at = clock_timestamp()
-                WHERE id = $1 AND user_id = $2 AND status = 'draft'
+                WHERE id = $1 AND user_id = $2
                 RETURNING {_PLAN_COLUMNS}
                 """,
                 plan_id, user_id, "name" in changes, changes.get("name"), changes.get("period"),
                 changes.get("starts_at"), changes.get("ends_at"), changes.get("currency"),
                 changes.get("alert_category_ids"), json.dumps(changes["alert_templates"]) if "alert_templates" in changes else None,
                 "alert_threshold" in changes, changes.get("alert_threshold"),
-                _alert_levels_json(changes),
+                _alert_levels_json(changes), changes.get("repeat_after_end"),
             )
         except asyncpg.CheckViolationError as exc:
             if exc.constraint_name == "money_plans_window_order":
@@ -194,7 +223,7 @@ async def list_money_plans(
     rows = await pool.fetch(
         """
         SELECT p.id, p.name, p.period, p.starts_at, p.ends_at, p.currency, p.status,
-               p.converted_at, p.created_at, p.updated_at,
+               p.converted_at, p.created_at, p.updated_at, p.repeat_after_end, p.repeat_generated_at,
                COUNT(e.id) AS entry_count,
                COALESCE(SUM(e.amount) FILTER (WHERE e.kind = 'income'), 0.00) AS income,
                COALESCE(SUM(e.amount) FILTER (WHERE e.kind = 'expense' AND e.entry_type = 'general'), 0.00)

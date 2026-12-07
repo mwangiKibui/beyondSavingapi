@@ -24,6 +24,7 @@ from app.repositories.statement_imports import (
     wait_for_lender_layout,
 )
 from app.services.money_plan_alerts import watch_plan_alerts
+from app.services.money_plan_repeats import watch_plan_repeats
 from app.repositories.notifications import notify_admins_layout_waiting, notify_statement_ready
 from app.repositories.statement_profiles import (
     get_profile,
@@ -493,12 +494,13 @@ async def run_worker(pool: asyncpg.Pool) -> None:
 async def main() -> None:
     settings = get_settings()
     pool = await asyncpg.create_pool(settings.database_url)
-    alerts = asyncio.create_task(watch_plan_alerts(pool))
+    watchers = [asyncio.create_task(watch(pool)) for watch in (watch_plan_alerts, watch_plan_repeats)]
     try:
         await run_worker(pool)
     finally:
-        alerts.cancel()
-        await asyncio.gather(alerts, return_exceptions=True)
+        for watcher in watchers:
+            watcher.cancel()
+        await asyncio.gather(*watchers, return_exceptions=True)
         await pool.close()
 
 

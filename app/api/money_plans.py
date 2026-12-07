@@ -13,6 +13,7 @@ from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.security import get_current_user_id
 from app.repositories.money_plans import (
+    InvalidCopySelectionError,
     add_money_plan_entry,
     create_money_plan,
     delete_draft_money_plan,
@@ -48,6 +49,7 @@ class CreateMoneyPlanRequest(BaseModel):
     period: Period
     starts_at: datetime
     ends_at: datetime
+    repeat_after_end: bool = False
 
     @model_validator(mode="after")
     def check_window(self) -> "CreateMoneyPlanRequest":
@@ -70,6 +72,7 @@ class DuplicateMoneyPlanRequest(CreateMoneyPlanRequest):
     ends_at: AwareDatetime
     time_zone: Annotated[str, AfterValidator(_valid_time_zone)] = "Africa/Nairobi"
     request_id: UUID | None = None
+    entry_ids: list[UUID] | None = None
 
 
 AlertMessage = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
@@ -83,6 +86,7 @@ class UpdateMoneyPlanRequest(BaseModel):
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     currency: CurrencyCode | None = None
+    repeat_after_end: bool | None = None
 
     alert_category_ids: list[UUID] | None = None
     alert_templates: dict[Literal["app", "sms", "email"], Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]] | None = None
@@ -110,6 +114,8 @@ class MoneyPlanResponse(BaseModel):
     converted_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    repeat_after_end: bool = False
+    repeat_generated_at: datetime | None = None
 
 
 class MoneyPlanSummary(BaseModel):
@@ -240,6 +246,7 @@ async def create_money_plan_endpoint(
             period=payload.period,
             starts_at=payload.starts_at,
             ends_at=payload.ends_at,
+            repeat_after_end=payload.repeat_after_end,
         )
     except Exception:
         logger.error("Unexpected error creating money plan for user %s", user_id, exc_info=True)
@@ -263,6 +270,10 @@ async def duplicate_money_plan_endpoint(
             pool, user_id=user_id, plan_id=plan_id, inherit_name="name" not in payload.model_fields_set,
             **payload.model_dump(),
         )
+    except InvalidCopySelectionError:
+        raise HTTPException(
+            status_code=409, detail="Some selected entries have changed. Reopen the copy drawer and try again.",
+        ) from None
     except Exception:
         logger.exception("Unexpected error duplicating money plan %s for user %s", plan_id, user_id)
         raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
