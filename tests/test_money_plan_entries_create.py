@@ -51,10 +51,8 @@ def test_create_entry_preserves_cents_and_optional_details(client, user, monkeyp
     assert response.json()["id"] == str(stored["id"])
     assert response.json()["amount"] == "10000.25"
     assert create.await_args.kwargs == dict(
-        user_id=user, plan_id=PLAN, kind="income", entry_type="general", label="Salary", amount=Decimal("10000.25"),
+        user_id=user, plan_id=PLAN, kind="income", label="Salary", amount=Decimal("10000.25"),
         category_id=category_id, expected_date=date(2026, 12, 10), note="First payday",
-        institution_id=None, institution_other=None, product_name=None, account_id=None,
-        loan_outstanding=None, loan_end_date=None,
     )
 
 

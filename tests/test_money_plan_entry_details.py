@@ -1,3 +1,4 @@
+import asyncio
 import os
 from uuid import uuid4
 
@@ -93,3 +94,86 @@ async def test_loan_details_and_type_validation(plan):
     updated = (await client.patch(row_url, json={"entry_type": "saving", "account_id": account})).json()
     assert updated["loan_outstanding"] is None and updated["account_id"] == account
     assert updated["institution_other"] == "My lender"
+
+
+async def _loan(pool, account, *, kind="loan", currency="KES", instalment=None):
+    return str(await pool.fetchval(
+        """INSERT INTO loans_all(user_id, linked_account_id, kind, lender_other, currency, amount, instalment)
+           SELECT user_id,id,$2,'Community lender',$3,1600,$4 FROM accounts WHERE id=$1 RETURNING id""",
+        account, kind, currency, instalment,
+    ))
+
+
+async def test_linked_repayment_prefills_and_preserves_snapshots(plan):
+    client, url, pool, _, (account, _) = plan
+    loan = await _loan(pool, account, instalment=200)
+    initial_loans = (await client.get("/loans")).json()
+    repayment = dict(kind="expense", entry_type="loan_repayment", label="January repayment", loan_id=loan)
+    response = await client.post(url + "/entries", json=repayment)
+    assert response.status_code == 201, response.text
+    entry = response.json()
+    assert entry["loan_id"] == loan and entry["loan_outstanding"] == "1600.00" and entry["amount"] == "200.00"
+    row_url = url + "/entries/" + entry["id"]
+    edited = (await client.patch(row_url, json={"amount": "175.25"})).json()
+    assert edited["loan_outstanding"] == "1600.00" and edited["amount"] == "175.25"
+    assert (await client.get("/loans")).json() == initial_loans
+    await pool.execute("UPDATE loans_all SET status='paid_off' WHERE id=$1", loan)
+    assert (await client.patch(row_url, json={"note": "Previously scheduled"})).status_code == 200
+    assert (await client.post(url + "/entries", json=repayment)).status_code == 422
+    await pool.execute("UPDATE loans_all SET deleted_at=now() WHERE id=$1", loan)
+    detail = (await client.get(url)).json()
+    saved = detail["entries"][0]
+    assert saved["loan_id"] == loan and saved["loan_lender_name"] == "Community lender" and saved["loan_kind"] == "loan"
+    assert saved["loan_outstanding"] == "1600.00" and detail["summary"]["loan_repayments"] == "175.25"
+    updated = (await client.patch(row_url, json={"loan_id": None, "institution_other": "Manual lender"})).json()
+    assert updated["loan_id"] is None and updated["institution_other"] == "Manual lender"
+
+
+async def test_loan_selection_eligibility_and_defaults_on_switch(plan):
+    client, url, pool, _, (account, other) = plan
+    loan = await _loan(pool, account, instalment=110)
+    overdraft = await _loan(pool, account, kind="overdraft")
+    foreign = await _loan(pool, other)
+    usd = await _loan(pool, account, currency="USD")
+    payload = dict(kind="expense", entry_type="loan_repayment", label="January", amount="20", institution_other="Manual")
+    entry = (await client.post(url + "/entries", json=payload)).json()
+    row_url = url + "/entries/" + entry["id"]
+    for change in ({"loan_id": foreign}, {"loan_id": usd}, {"loan_id": str(uuid4())},
+                   {"loan_id": loan, "institution_other": "Other lender"}, {"loan_id": loan, "entry_type": "saving"}):
+        assert (await client.patch(row_url, json=change)).status_code == 422
+    assert (await client.get(url)).json()["entries"][0]["institution_other"] == "Manual"
+    linked = (await client.patch(row_url, json={"loan_id": loan})).json()
+    assert linked["loan_id"] == loan and linked["institution_other"] is None
+    assert linked["amount"] == "110.00" and linked["loan_outstanding"] == "1600.00"
+    with_override = await client.patch(row_url, json={"loan_id": overdraft, "amount": "43.25", "loan_outstanding": None})
+    assert with_override.status_code == 200
+    assert with_override.json()["amount"] == "43.25" and with_override.json()["loan_outstanding"] is None
+    assert (await client.get(url)).json()["entries"][0]["loan_kind"] == "overdraft"
+    assert (await client.patch(row_url, json={"entry_type": "general"})).json()["loan_id"] is None
+    repayment = dict(kind="expense", entry_type="loan_repayment", label="January")
+    assert (await client.post(url + "/entries", json=repayment | {"loan_id": overdraft})).status_code == 422
+    await pool.execute(
+        "UPDATE loans_all SET instalment=NULL, repayment_frequency='once', repayment_date=CURRENT_DATE WHERE id=$1",
+        loan,
+    )
+    one_off = await client.post(url + "/entries", json=repayment | {"loan_id": loan})
+    assert one_off.status_code == 201
+    assert one_off.json()["amount"] == "1600.00"
+
+
+async def test_changing_currency_and_linking_share_the_same_plan_lock(plan):
+    client, url, pool, _, (account, _) = plan
+    loan = await _loan(pool, account, instalment=200)
+    line = dict(kind="expense", entry_type="loan_repayment", label="Loan", loan_id=loan)
+    created, changed = await asyncio.gather(
+        client.post(url + "/entries", json=line), client.patch(url, json={"currency": "USD"}),
+    )
+    assert (created.status_code, changed.status_code) in {(201, 409), (422, 200)}
+    if changed.status_code == 200:
+        assert (await client.patch(url, json={"currency": "KES"})).status_code == 200
+        created = await client.post(url + "/entries", json=line)
+    assert created.status_code == 201
+    assert (await client.patch(url, json={"currency": "USD", "name": "rejected"})).status_code == 409
+    assert (await client.get(url)).json()["currency"] == "KES"
+    assert (await client.patch(url + "/entries/" + created.json()["id"], json={"loan_id": None})).status_code == 200
+    assert (await client.patch(url, json={"currency": "USD"})).status_code == 200
