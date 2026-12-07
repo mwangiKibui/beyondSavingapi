@@ -159,3 +159,11 @@ async def test_failed_copy_rolls_back_and_can_retry(planner, monkeypatch):
     assert await pool.fetchval("SELECT count(*) FROM money_plans WHERE user_id=$1", owner) == 1
     retry = await client.post(url + "/duplicate", json=data)
     assert retry.status_code == 201 and retry.json()["entry_count"] == 0
+
+
+async def test_clearing_copy_name_uses_window_title_and_preserves_source(planner):
+    client, _, _, _, source = planner
+    result = await client.post(source + "/duplicate", json={**FEBRUARY, "name": None})
+    assert result.status_code == 201
+    assert result.json()["name"] is None
+    assert (await client.get(source)).json()["name"] == "January"

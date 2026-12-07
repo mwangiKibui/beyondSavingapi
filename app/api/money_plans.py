@@ -250,7 +250,10 @@ async def duplicate_money_plan_endpoint(
 ) -> dict:
     _require_pool(pool)
     try:
-        plan = await duplicate_money_plan(pool, user_id=user_id, plan_id=plan_id, **payload.model_dump())
+        plan = await duplicate_money_plan(
+            pool, user_id=user_id, plan_id=plan_id, inherit_name="name" not in payload.model_fields_set,
+            **payload.model_dump(),
+        )
     except Exception:
         logger.exception("Unexpected error duplicating money plan %s for user %s", plan_id, user_id)
         raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None

@@ -71,7 +71,7 @@ def _copied_expected_date(
 
 async def duplicate_money_plan(
     pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, name: str | None, period: str,
-    starts_at: datetime, ends_at: datetime, time_zone: str, request_id: UUID | None,
+    starts_at: datetime, ends_at: datetime, time_zone: str, request_id: UUID | None, inherit_name: bool,
 ) -> dict | None:
     # Scope retry keys to both owner and source. Concurrent submissions use the same
     # primary key and ON CONFLICT waits for the first copy to commit or roll back.
@@ -88,7 +88,7 @@ async def duplicate_money_plan(
         created = await conn.fetchval("""
             INSERT INTO money_plans(id,user_id,name,period,starts_at,ends_at,currency)
             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING RETURNING id""",
-            draft_id, user_id, name or source["name"], period, starts_at, ends_at, source["currency"],
+            draft_id, user_id, source["name"] if inherit_name else name, period, starts_at, ends_at, source["currency"],
         )
         if created:
             entries = await conn.fetch(
