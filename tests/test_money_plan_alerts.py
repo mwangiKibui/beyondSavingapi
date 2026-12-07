@@ -1,0 +1,82 @@
+import os
+from uuid import uuid4
+
+import asyncpg
+import pytest
+
+from app.repositories.money_plans import update_money_plan
+from app.services.money_plan_alerts import evaluate_plan_alerts
+
+
+@pytest.mark.asyncio
+async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
+    dsn = os.getenv("LOANS_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("Set LOANS_TEST_DATABASE_URL to a migrated PostgreSQL database")
+    async with asyncpg.create_pool(dsn, min_size=1, max_size=2) as pool:
+        user = await pool.fetchval("""
+            INSERT INTO users (email, first_name, last_name, password_hash)
+            VALUES ($1, 'Alert', 'Test', 'unusable') RETURNING id
+        """, f"alerts-{uuid4()}@example.com")
+        try:
+            plan = await pool.fetchval("""
+                INSERT INTO money_plans(user_id,name,period,starts_at,ends_at)
+                VALUES($1, 'Test plan', 'custom', now() - interval '1 day', now() + interval '1 day') RETURNING id
+            """, user)
+            category = await pool.fetchval("""
+                INSERT INTO categories (user_id,type,name) VALUES ($1,'expense','Groceries') RETURNING id
+            """, user)
+            account = await pool.fetchval("""
+                INSERT INTO accounts (user_id,account_type,nickname,account_number)
+                VALUES ($1,'bank','Test',$2) RETURNING id
+            """, user, str(uuid4()))
+            await pool.execute("""
+                INSERT INTO money_plan_entries(plan_id,kind,label,amount,category_id)
+                VALUES ($1,'expense','Groceries',1000,$2)
+            """, plan, category)
+
+            async def spend(amount):
+                await pool.execute("""
+                    WITH tx AS (
+                        INSERT INTO transactions(account_id,amount,direction,currency,txn_date)
+                        VALUES ($1,$3,'out','KES',(now() AT TIME ZONE 'Africa/Nairobi')::date) RETURNING id
+                    )
+                    INSERT INTO allocations(transaction_id,category_id,amount,currency,original_amount,original_currency)
+                    SELECT id,$2,$3,'KES',$3,'KES' FROM tx
+                """, account, category, amount)
+
+            async def notifications():
+                return await pool.fetch(
+                    "SELECT state, body FROM notifications WHERE user_id=$1 AND money_plan_id=$2 ORDER BY created_at",
+                    user, plan,
+                )
+
+            await spend(700)
+            await evaluate_plan_alerts(pool)
+            assert not await notifications()
+            await update_money_plan(pool, user_id=user, plan_id=plan, changes={
+                "category_alerts": True, "overall_alerts": True, "alert_threshold": 75,
+            })
+            await evaluate_plan_alerts(pool)
+            assert not await notifications()
+            await spend(50)
+            await evaluate_plan_alerts(pool)
+            await evaluate_plan_alerts(pool)
+            alerts = await notifications()
+            assert len(alerts) == 1 and alerts[0]["state"] == "near"
+            assert "Groceries: KES 750.00 of 1000.00" in alerts[0]["body"]
+            assert "Overall expenses: KES 750.00 of 1000.00" in alerts[0]["body"]
+            await spend(250)
+            await evaluate_plan_alerts(pool)
+            assert [alert["state"] for alert in await notifications()] == ["near", "at"]
+            await pool.execute("UPDATE money_plans SET status='archived' WHERE id=$1", plan)
+            await spend(100)
+            await evaluate_plan_alerts(pool)
+            assert len(await notifications()) == 2
+        finally:
+            await pool.execute("""
+                DELETE FROM allocations WHERE transaction_id IN (
+                    SELECT t.id FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE a.user_id=$1
+                )
+            """, user)
+            await pool.execute("DELETE FROM users WHERE id=$1", user)

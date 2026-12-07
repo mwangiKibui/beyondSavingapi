@@ -80,11 +80,15 @@ class UpdateMoneyPlanRequest(BaseModel):
     ends_at: datetime | None = None
     currency: CurrencyCode | None = None
 
+    category_alerts: bool | None = None
+    overall_alerts: bool | None = None
+    alert_threshold: int | None = Field(default=None, ge=50, le=99)
+
     @model_validator(mode="after")
     def check_changes(self) -> "UpdateMoneyPlanRequest":
         if not self.model_fields_set:
             raise ValueError("Provide at least one field to update")
-        for name in self.model_fields_set - {"name"}:
+        for name in self.model_fields_set - {"name", "alert_threshold"}:
             if getattr(self, name) is None:
                 raise ValueError(f"{name} cannot be null")
         return self

@@ -149,12 +149,17 @@ async def update_money_plan(
                     starts_at = COALESCE($6, starts_at),
                     ends_at = COALESCE($7, ends_at),
                     currency = COALESCE($8, currency),
+                    category_alerts = COALESCE($9, category_alerts),
+                    overall_alerts = COALESCE($10, overall_alerts),
+                    alert_threshold = CASE WHEN $11 THEN $12 ELSE alert_threshold END,
                     updated_at = clock_timestamp()
                 WHERE id = $1 AND user_id = $2 AND status = 'draft'
                 RETURNING {_PLAN_COLUMNS}
                 """,
                 plan_id, user_id, "name" in changes, changes.get("name"), changes.get("period"),
                 changes.get("starts_at"), changes.get("ends_at"), changes.get("currency"),
+                changes.get("category_alerts"), changes.get("overall_alerts"),
+                "alert_threshold" in changes, changes.get("alert_threshold"),
             )
         except asyncpg.CheckViolationError as exc:
             if exc.constraint_name == "money_plans_window_order":

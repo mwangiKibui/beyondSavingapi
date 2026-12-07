@@ -35,6 +35,7 @@ class NotificationItem(BaseModel):
     plan_id: UUID | None
     # ab-315: the upload a statement notification is about.
     import_id: UUID | None = None
+    money_plan_id: UUID | None = None
     read_at: datetime | None
     created_at: datetime
 
