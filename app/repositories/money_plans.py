@@ -1,3 +1,4 @@
+import json
 from calendar import monthrange
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -123,6 +124,14 @@ async def duplicate_money_plan(
         return plans[0]
 
 
+def _alert_levels_json(changes: dict) -> str | None:
+    if "alert_level_templates" in changes:
+        return json.dumps(changes["alert_level_templates"])
+    if "alert_templates" in changes:
+        return "{}"
+    return None
+
+
 async def update_money_plan(
     pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, changes: dict,
 ) -> dict | Literal["not_found", "not_draft", "invalid_window", "loan_currency_conflict"]:
@@ -149,12 +158,24 @@ async def update_money_plan(
                     starts_at = COALESCE($6, starts_at),
                     ends_at = COALESCE($7, ends_at),
                     currency = COALESCE($8, currency),
+                    alert_category_ids = CASE WHEN $9::uuid[] IS NULL THEN alert_category_ids ELSE ARRAY(
+                        SELECT DISTINCT e.category_id
+                        FROM money_plan_entries e
+                        WHERE e.plan_id = $1 AND e.kind = 'expense' AND e.entry_type = 'general'
+                          AND e.amount > 0 AND e.category_id = ANY($9::uuid[])
+                    ) END,
+                    alert_templates = COALESCE($10::jsonb, alert_templates),
+                    alert_threshold = CASE WHEN $11 THEN $12 ELSE alert_threshold END,
+                    alert_level_templates = COALESCE($13::jsonb, alert_level_templates),
                     updated_at = clock_timestamp()
                 WHERE id = $1 AND user_id = $2 AND status = 'draft'
                 RETURNING {_PLAN_COLUMNS}
                 """,
                 plan_id, user_id, "name" in changes, changes.get("name"), changes.get("period"),
                 changes.get("starts_at"), changes.get("ends_at"), changes.get("currency"),
+                changes.get("alert_category_ids"), json.dumps(changes["alert_templates"]) if "alert_templates" in changes else None,
+                "alert_threshold" in changes, changes.get("alert_threshold"),
+                _alert_levels_json(changes),
             )
         except asyncpg.CheckViolationError as exc:
             if exc.constraint_name == "money_plans_window_order":

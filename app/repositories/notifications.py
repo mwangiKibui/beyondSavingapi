@@ -201,7 +201,7 @@ async def list_notifications(
 
     rows = await pool.fetch(
         f"""
-        SELECT id, type, state, title, body, budget_id, plan_id, import_id, read_at, created_at
+        SELECT id, type, state, title, body, budget_id, plan_id, import_id, money_plan_id, read_at, created_at
         {base_query}
         ORDER BY created_at DESC
         LIMIT $5 OFFSET $6
@@ -234,7 +234,7 @@ async def mark_notification_read(
         UPDATE notifications
         SET read_at = COALESCE(read_at, now())
         WHERE id = $1 AND user_id = $2
-        RETURNING id, type, state, title, body, budget_id, plan_id, import_id, read_at, created_at
+        RETURNING id, type, state, title, body, budget_id, plan_id, import_id, money_plan_id, read_at, created_at
         """,
         notification_id,
         user_id,

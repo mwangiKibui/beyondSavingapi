@@ -72,6 +72,10 @@ class DuplicateMoneyPlanRequest(CreateMoneyPlanRequest):
     request_id: UUID | None = None
 
 
+AlertMessage = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+AlertLevel = Annotated[str, StringConstraints(pattern=r"^(?:[5-9][0-9]|100|101)$")]
+
+
 class UpdateMoneyPlanRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: PlanName = None
@@ -80,11 +84,16 @@ class UpdateMoneyPlanRequest(BaseModel):
     ends_at: datetime | None = None
     currency: CurrencyCode | None = None
 
+    alert_category_ids: list[UUID] | None = None
+    alert_templates: dict[Literal["app", "sms", "email"], Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]] | None = None
+    alert_level_templates: dict[Literal["app", "sms", "email"], dict[AlertLevel, AlertMessage]] | None = None
+    alert_threshold: int | None = Field(default=None, ge=50, le=99)
+
     @model_validator(mode="after")
     def check_changes(self) -> "UpdateMoneyPlanRequest":
         if not self.model_fields_set:
             raise ValueError("Provide at least one field to update")
-        for name in self.model_fields_set - {"name"}:
+        for name in self.model_fields_set - {"name", "alert_threshold"}:
             if getattr(self, name) is None:
                 raise ValueError(f"{name} cannot be null")
         return self
