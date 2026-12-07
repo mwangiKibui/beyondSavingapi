@@ -118,6 +118,7 @@ class EntryDetails(BaseModel):
     institution_other: Annotated[str | None, AfterValidator(_clean_optional_text)] = None
     product_name: Annotated[str | None, AfterValidator(_clean_optional_text)] = None
     account_id: UUID | None = None
+    loan_id: UUID | None = None
     loan_outstanding: EntryAmount | None = None
     loan_end_date: date | None = None
 
@@ -126,13 +127,15 @@ class CreateMoneyPlanEntryRequest(EntryDetails):
     kind: EntryKind
     entry_type: EntryType = "general"
     label: EntryLabel
-    amount: EntryAmount
+    amount: EntryAmount | None = None
     category_id: UUID | None = None
     expected_date: date | None = None
     note: str | None = None
 
     @model_validator(mode="after")
     def check_entry_type(self) -> "CreateMoneyPlanEntryRequest":
+        if self.amount is None and ("amount" in self.model_fields_set or self.loan_id is None):
+            raise ValueError("Enter the planned amount")
         if self.kind == "income" and self.entry_type != "general":
             raise ValueError("Income entries must have entry_type general")
         return self
@@ -176,6 +179,8 @@ class MoneyPlanEntryResponse(EntryDetails):
 class MoneyPlanEntryDetail(MoneyPlanEntryResponse):
     institution_name: str | None = None
     account_name: str | None = None
+    loan_lender_name: str | None = None
+    loan_kind: Literal["loan", "overdraft"] | None = None
 
 
 class MoneyPlanDetailResponse(MoneyPlanListItem):
@@ -256,6 +261,8 @@ async def update_money_plan_endpoint(
         raise HTTPException(status_code=404, detail="Money plan not found")
     if plan == "not_draft":
         raise HTTPException(status_code=409, detail="Only draft plans can be updated")
+    if plan == "loan_currency_conflict":
+        raise HTTPException(status_code=409, detail="Unlink loans in other currencies before changing the plan currency")
     if plan == "invalid_window":
         raise HTTPException(status_code=422, detail="ends_at must be after starts_at")
     return plan
@@ -310,7 +317,7 @@ async def add_money_plan_entry_endpoint(
 ) -> dict:
     _require_pool(pool)
     try:
-        entry = await add_money_plan_entry(pool, user_id=user_id, plan_id=plan_id, **payload.model_dump())
+        entry = await add_money_plan_entry(pool, user_id=user_id, plan_id=plan_id, **payload.model_dump(exclude_unset=True))
     except Exception:
         logger.exception("Unexpected error adding an entry to money plan %s", plan_id)
         raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
@@ -332,6 +339,9 @@ _ENTRY_ERRORS = {
     "invalid_details": "These details do not apply to this entry type",
     "conflicting_institution": "Choose a listed institution or enter an unlisted name",
     "invalid_institution": "Choose an active institution for this entry type",
+    "conflicting_lender": "Choose a tracked loan or enter a lender",
+    "invalid_loan": "Choose an active loan or overdraft in the plan currency",
+    "missing_amount": "Enter the planned repayment amount",
     "invalid_account": "Choose one of your active accounts",
 }
 

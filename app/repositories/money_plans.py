@@ -5,6 +5,7 @@ from uuid import UUID
 
 import asyncpg
 
+from app.repositories.loans import get_loan_summary
 from app.services.money_plan_summary import summarise_money_plan
 
 # Columns every money-plan endpoint returns. status and currency are left to
@@ -13,7 +14,7 @@ from app.services.money_plan_summary import summarise_money_plan
 _PLAN_COLUMNS = "id, name, period, starts_at, ends_at, currency, status, converted_at, created_at, updated_at"
 _INSTITUTION_FIELDS = ("institution_id", "institution_other")
 _SAVING_FIELDS = ("product_name", "account_id")
-_LOAN_FIELDS = ("loan_outstanding", "loan_end_date")
+_LOAN_FIELDS = ("loan_id", "loan_outstanding", "loan_end_date")
 _DETAIL_FIELDS = (*_INSTITUTION_FIELDS, *_SAVING_FIELDS, *_LOAN_FIELDS)
 _DETAILS_BY_TYPE = {
     "general": (),
@@ -54,35 +55,42 @@ async def create_money_plan(
 
 async def update_money_plan(
     pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, changes: dict,
-) -> dict | Literal["not_found", "not_draft", "invalid_window"]:
-    # Merge against the current row in one UPDATE so concurrent patches preserve
-    # omitted fields. Only the optional name distinguishes an explicit null.
-    try:
-        row = await pool.fetchrow(
-            f"""
-            UPDATE money_plans
-            SET name = CASE WHEN $3 THEN $4 ELSE name END,
-                period = COALESCE($5, period),
-                starts_at = COALESCE($6, starts_at),
-                ends_at = COALESCE($7, ends_at),
-                currency = COALESCE($8, currency),
-                updated_at = clock_timestamp()
-            WHERE id = $1 AND user_id = $2 AND status = 'draft'
-            RETURNING {_PLAN_COLUMNS}
-            """,
-            plan_id, user_id, "name" in changes, changes.get("name"), changes.get("period"),
-            changes.get("starts_at"), changes.get("ends_at"), changes.get("currency"),
-        )
-    except asyncpg.CheckViolationError as exc:
-        if exc.constraint_name == "money_plans_window_order":
-            return "invalid_window"
-        raise
-    if row is not None:
+) -> dict | Literal["not_found", "not_draft", "invalid_window", "loan_currency_conflict"]:
+    # Entry writers take this same lock before checking the plan currency.
+    async with pool.acquire() as conn, conn.transaction():
+        status = await _locked_plan_status(conn, user_id=user_id, plan_id=plan_id)
+        if status is None:
+            return "not_found"
+        if status != "draft":
+            return "not_draft"
+        if "currency" in changes and await conn.fetchval(
+            """SELECT EXISTS (
+                   SELECT 1 FROM money_plan_entries e JOIN loans_all l ON l.id = e.loan_id
+                   WHERE e.plan_id = $1 AND l.currency <> $2
+               )""", plan_id, changes["currency"],
+        ):
+            return "loan_currency_conflict"
+        try:
+            row = await conn.fetchrow(
+                f"""
+                UPDATE money_plans
+                SET name = CASE WHEN $3 THEN $4 ELSE name END,
+                    period = COALESCE($5, period),
+                    starts_at = COALESCE($6, starts_at),
+                    ends_at = COALESCE($7, ends_at),
+                    currency = COALESCE($8, currency),
+                    updated_at = clock_timestamp()
+                WHERE id = $1 AND user_id = $2 AND status = 'draft'
+                RETURNING {_PLAN_COLUMNS}
+                """,
+                plan_id, user_id, "name" in changes, changes.get("name"), changes.get("period"),
+                changes.get("starts_at"), changes.get("ends_at"), changes.get("currency"),
+            )
+        except asyncpg.CheckViolationError as exc:
+            if exc.constraint_name == "money_plans_window_order":
+                return "invalid_window"
+            raise
         return dict(row)
-    exists = await pool.fetchval(
-        "SELECT EXISTS (SELECT 1 FROM money_plans WHERE id = $1 AND user_id = $2)", plan_id, user_id,
-    )
-    return "not_draft" if exists else "not_found"
 
 
 async def list_money_plans(pool: asyncpg.Pool, *, user_id: UUID, status: str | None) -> list[dict]:
@@ -156,10 +164,13 @@ async def get_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) ->
             return None
         rows = await conn.fetch(
             """
-            SELECT e.*, i.name AS institution_name, a.nickname AS account_name
+            SELECT e.*, i.name AS institution_name, a.nickname AS account_name,
+                   COALESCE(lender.name, loan.lender_other) AS loan_lender_name, loan.kind AS loan_kind
             FROM money_plan_entries e
             LEFT JOIN institutions i ON i.id = e.institution_id
             LEFT JOIN accounts a ON a.id = e.account_id AND a.user_id = $2
+            LEFT JOIN loans_all loan ON loan.id = e.loan_id AND loan.user_id = $2
+            LEFT JOIN institutions lender ON lender.id = loan.institution_id
             WHERE e.plan_id = $1
             ORDER BY e.sort_order, e.created_at, e.id
             """,
@@ -228,6 +239,44 @@ async def _validate_entry(conn, *, user_id: UUID, entry: dict, previous: dict) -
     return None
 
 
+async def _apply_loan_selection(
+    conn, *, user_id: UUID, plan_id: UUID, updated: dict, changes: dict, previous: dict,
+) -> str | None:
+    loan_id = updated.get("loan_id")
+    if loan_id is None:
+        return None
+    if updated["entry_type"] != "loan_repayment":
+        return "invalid_details"
+    if any(changes.get(field) is not None for field in _INSTITUTION_FIELDS):
+        return "conflicting_lender"
+    if loan_id == previous.get("loan_id"):
+        return None
+
+    # Lock the selected loan so payoff or deletion cannot overtake validation.
+    # The caller already holds the parent plan lock, including its currency.
+    eligible = await conn.fetchval(
+        """SELECT l.id FROM loans l JOIN money_plans p ON p.id = $2 AND p.currency = l.currency
+           WHERE l.user_id = $1 AND l.id = $3 AND l.status = 'active' FOR SHARE OF l""",
+        user_id, plan_id, loan_id,
+    )
+    if eligible is None:
+        return "invalid_loan"
+    for field in _INSTITUTION_FIELDS:
+        updated[field] = None
+    if "loan_outstanding" not in changes or "amount" not in changes:
+        summary = await get_loan_summary(conn, user_id=user_id, loan_id=loan_id)
+        if "loan_outstanding" not in changes:
+            updated["loan_outstanding"] = summary["balance"]
+        if "amount" not in changes:
+            amount = summary["instalment"]
+            if amount is None and summary["repayment_frequency"] == "once":
+                amount = summary["balance"]
+            if amount is None:
+                return "missing_amount"
+            updated["amount"] = amount
+    return None
+
+
 async def add_money_plan_entry(pool: asyncpg.Pool, *, plan_id: UUID, user_id: UUID, **fields) -> dict | str:
     async with pool.acquire() as conn, conn.transaction():
         plan_status = await _locked_plan_status(conn, plan_id=plan_id, user_id=user_id)
@@ -235,7 +284,13 @@ async def add_money_plan_entry(pool: asyncpg.Pool, *, plan_id: UUID, user_id: UU
             return "not_found"
         if plan_status != "draft":
             return "not_draft"
-        invalid = await _validate_entry(conn, user_id=user_id, entry=fields, previous={})
+        entry = {"entry_type": "general", **fields}
+        invalid = await _apply_loan_selection(
+            conn, user_id=user_id, plan_id=plan_id, updated=entry, changes=fields, previous={},
+        )
+        if invalid:
+            return invalid
+        invalid = await _validate_entry(conn, user_id=user_id, entry=entry, previous={})
         if invalid:
             return invalid
         columns = ", ".join(_ENTRY_FIELDS)
@@ -246,7 +301,7 @@ async def add_money_plan_entry(pool: asyncpg.Pool, *, plan_id: UUID, user_id: UU
             VALUES ($1, {parameters}, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM money_plan_entries WHERE plan_id = $1))
             RETURNING {_ENTRY_COLUMNS}
             """,
-            plan_id, *(fields.get(name) for name in _ENTRY_FIELDS),
+            plan_id, *(entry.get(name) for name in _ENTRY_FIELDS),
         )
         await conn.execute("UPDATE money_plans SET updated_at = clock_timestamp() WHERE id = $1", plan_id)
         return dict(row)
@@ -280,6 +335,11 @@ async def update_money_plan_entry(
             for field in _DETAIL_FIELDS:
                 if field not in _DETAILS_BY_TYPE[updated["entry_type"]] and field not in changes:
                     updated[field] = None
+        invalid = await _apply_loan_selection(
+            conn, user_id=user_id, plan_id=plan_id, updated=updated, changes=changes, previous=entry,
+        )
+        if invalid:
+            return invalid
         invalid = await _validate_entry(conn, user_id=user_id, entry=updated, previous=entry)
         if invalid:
             return invalid
