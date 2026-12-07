@@ -74,15 +74,30 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
             assert alerts[0]["body"] == "Test plan — Groceries: KES 750.00 of 1000.00"
             assert await pool.fetchval("SELECT alert_category_ids FROM money_plans WHERE id=$1", plan) == [category]
             assert await pool.fetchval("SELECT alert_templates ->> 'email' FROM money_plans WHERE id=$1", plan) == "{plan}"
+            await update_money_plan(pool, user_id=user, plan_id=plan, changes={
+                "alert_level_templates": {"app": {
+                    "75": "Spent {spent} on {category} of {cap}",
+                    "100": "Reached {category}: {spent} of {cap}",
+                    "101": "Over {category}: {spent} of {cap}",
+                }},
+            })
             await spend(250)
             await evaluate_plan_alerts(pool)
-            assert [alert["state"] for alert in await notifications()] == ["near", "at"]
+            alerts = await notifications()
+            assert [alert["state"] for alert in alerts] == ["near", "at"]
+            assert alerts[-1]["body"] == "Reached Groceries: KES 1,000.00 of KES 1,000.00"
+            await spend(25)
+            await evaluate_plan_alerts(pool)
+            await evaluate_plan_alerts(pool)
+            alerts = await notifications()
+            assert len(alerts) == 3
+            assert alerts[-1]["body"] == "Over Groceries: KES 1,025.00 of KES 1,000.00"
             await update_money_plan(pool, user_id=user, plan_id=plan, changes={
                 "alert_templates": {"sms": "{expenses}", "email": "{plan}"},
             })
             await spend(100)
             await evaluate_plan_alerts(pool)
-            assert len(await notifications()) == 2
+            assert len(await notifications()) == 3
         finally:
             await pool.execute("""
                 DELETE FROM allocations WHERE transaction_id IN (

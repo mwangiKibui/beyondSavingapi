@@ -16,13 +16,17 @@ async def evaluate_plan_alerts(pool: asyncpg.Pool) -> None:
         WITH current_day AS (
             SELECT (now() AT TIME ZONE 'Africa/Nairobi')::date AS today
         ), active AS (
-            SELECT p.id, p.user_id, p.name, p.currency, p.alert_category_ids, p.alert_templates,
-                   COALESCE(p.alert_threshold / 100.0, u.near_threshold) AS threshold,
+            SELECT p.id, p.user_id, p.name, p.currency, p.alert_category_ids,
+                   CASE WHEN p.alert_level_templates <> '{{}}'::jsonb THEN p.alert_level_templates -> 'app'
+                   WHEN p.alert_templates ? 'app' THEN jsonb_build_object(
+                       COALESCE(p.alert_threshold, GREATEST(50, LEAST(99, round(u.near_threshold * 100))))::text,
+                       p.alert_templates ->> 'app', '100', p.alert_templates ->> 'app', '101', p.alert_templates ->> 'app'
+                   ) END AS app_templates,
                    (p.starts_at AT TIME ZONE 'Africa/Nairobi')::date AS first_day,
                    ((p.ends_at - interval '1 microsecond') AT TIME ZONE 'Africa/Nairobi')::date AS last_day,
                    d.today
             FROM money_plans p JOIN users u ON u.id = p.user_id CROSS JOIN current_day d
-            WHERE p.status <> 'archived' AND cardinality(p.alert_category_ids) > 0 AND p.alert_templates ? 'app'
+            WHERE p.status <> 'archived' AND cardinality(p.alert_category_ids) > 0
               AND d.today BETWEEN (p.starts_at AT TIME ZONE 'Africa/Nairobi')::date
                 AND ((p.ends_at - interval '1 microsecond') AT TIME ZONE 'Africa/Nairobi')::date
         ), planned AS (
@@ -46,13 +50,18 @@ async def evaluate_plan_alerts(pool: asyncpg.Pool) -> None:
             GROUP BY p.id, a.category_id
         ), crossed AS (
             SELECT p.id, p.user_id, COALESCE(p.name, 'your plan') AS plan_name, p.currency,
-                   l.category_id::text AS scope_key, c.name AS label, p.alert_templates ->> 'app' AS template,
-                   l.cap, a.spent,
-                   CASE WHEN a.spent > l.cap THEN 3 WHEN a.spent = l.cap THEN 2 ELSE 1 END AS level
+                   l.category_id::text AS scope_key, c.name AS label, chosen.template,
+                   l.cap, a.spent, chosen.level
             FROM active p JOIN planned l ON l.id = p.id
             JOIN actual a ON a.id = p.id AND a.category_id = l.category_id
             JOIN categories c ON c.id = l.category_id
-            WHERE a.spent >= l.cap * p.threshold
+            JOIN LATERAL (
+                SELECT key::smallint AS level, value AS template
+                FROM jsonb_each_text(p.app_templates)
+                WHERE CASE WHEN key = '101' THEN a.spent > l.cap
+                           ELSE a.spent >= l.cap * key::numeric / 100 END
+                ORDER BY level DESC LIMIT 1
+            ) chosen ON TRUE
         ), recorded AS (
             INSERT INTO money_plan_alert_levels (plan_id, scope_key, level)
             SELECT id, scope_key, level FROM crossed ORDER BY id, scope_key
@@ -60,15 +69,22 @@ async def evaluate_plan_alerts(pool: asyncpg.Pool) -> None:
             WHERE money_plan_alert_levels.level < EXCLUDED.level
             RETURNING plan_id, scope_key
         )
+        , messages AS (
+            SELECT c.*, CASE WHEN c.spent > c.cap THEN 101 WHEN c.spent = c.cap THEN 100 ELSE c.level END AS reached,
+                   replace(replace(replace(replace(replace(c.template,
+                       '{{plan}}', c.plan_name), '{{category}}', c.label),
+                       '{{spent}}', trim(c.currency) || ' ' || to_char(c.spent, 'FM999,999,999,999,999,999,999,990.00')),
+                       '{{cap}}', trim(c.currency) || ' ' || to_char(c.cap, 'FM999,999,999,999,999,999,999,990.00')),
+                       '{{expenses}}', c.label || ': ' || trim(c.currency) || ' ' || round(c.spent, 2)::text
+                           || ' of ' || round(c.cap, 2)::text) AS message
+            FROM recorded r JOIN crossed c ON c.id = r.plan_id AND c.scope_key = r.scope_key
+        )
         INSERT INTO notifications (user_id, money_plan_id, type, state, title, body)
-        SELECT c.user_id, c.id, 'money_plan_alert',
-               CASE MAX(c.level) WHEN 3 THEN 'over' WHEN 2 THEN 'at' ELSE 'near' END,
-               'Spending update for ' || c.plan_name,
-               replace(replace(c.template, '{{plan}}', c.plan_name), '{{expenses}}',
-                   string_agg(c.label || ': ' || trim(c.currency) || ' ' || round(c.spent, 2)::text
-                       || ' of ' || round(c.cap, 2)::text, ' · ' ORDER BY c.label))
-        FROM recorded r JOIN crossed c ON c.id = r.plan_id AND c.scope_key = r.scope_key
-        GROUP BY c.user_id, c.id, c.plan_name, c.template
+        SELECT user_id, id, 'money_plan_alert',
+               CASE MAX(reached) WHEN 101 THEN 'over' WHEN 100 THEN 'at' ELSE 'near' END,
+               'Spending update for ' || plan_name,
+               string_agg(message, E'\n\n' ORDER BY label)
+        FROM messages GROUP BY user_id, id, plan_name
     """)
 
 
