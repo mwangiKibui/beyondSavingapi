@@ -32,7 +32,7 @@ async def create_user(
                     """
                     INSERT INTO users (email, first_name, last_name, password_hash)
                     VALUES ($1, $2, $3, $4)
-                    RETURNING id, email, first_name, last_name, default_currency, near_threshold, created_at
+                    RETURNING id, email, first_name, last_name, default_currency, near_threshold, created_at, session_version
                     """,
                     email,
                     first_name,
@@ -50,7 +50,7 @@ async def create_user(
 
 async def get_user_by_email(pool: asyncpg.Pool, email: str) -> dict | None:
     row = await pool.fetchrow(
-        "SELECT id, email, password_hash FROM users WHERE lower(email) = lower($1)",
+        "SELECT id, email, password_hash, session_version FROM users WHERE lower(email) = lower($1)",
         email,
     )
     return dict(row) if row else None
@@ -59,7 +59,7 @@ async def get_user_by_email(pool: asyncpg.Pool, email: str) -> dict | None:
 async def get_user_by_id(pool: asyncpg.Pool, user_id: UUID) -> dict | None:
     row = await pool.fetchrow(
         """
-        SELECT id, email, first_name, last_name, default_currency, near_threshold, created_at, role
+        SELECT id, email, first_name, last_name, default_currency, near_threshold, created_at, role, session_version
         FROM users
         WHERE id = $1
         """,
@@ -166,3 +166,7 @@ async def update_user_preferences(
         user_id,
     )
     return dict(row) if row else None
+
+
+async def bump_session_version(pool: asyncpg.Pool, user_id: UUID) -> None:
+    await pool.execute("UPDATE users SET session_version = session_version + 1 WHERE id = $1", user_id)

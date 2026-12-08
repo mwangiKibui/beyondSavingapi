@@ -53,7 +53,7 @@ def test_impersonate_rejects_non_admin(client, fake_pool, monkeypatch):
 
 def test_impersonate_returns_404_for_missing_target(client, fake_pool, monkeypatch):
     _as_admin(monkeypatch, "admin")
-    monkeypatch.setattr("app.api.admin.get_user_by_id", AsyncMock(return_value=None))
+    monkeypatch.setattr("app.api.admin.get_user_by_id", AsyncMock(side_effect=[{"role": "admin"}, None]))
     try:
         response = client.post(f"/admin/users/{uuid4()}/impersonate")
     finally:
@@ -89,9 +89,9 @@ def test_impersonate_mints_token_with_correct_read_only(
 
     async def fake_get_user_by_id(pool, user_id):
         if user_id == admin_id:
-            return {"id": admin_id, "role": admin_role}
+            return {"id": admin_id, "role": admin_role, "session_version": 1}
         if user_id == target_id:
-            return {"id": target_id, "role": "user"}
+            return {"id": target_id, "role": "user", "session_version": 1}
         return None
 
     monkeypatch.setattr("app.api.admin.get_user_by_id", AsyncMock(side_effect=fake_get_user_by_id))

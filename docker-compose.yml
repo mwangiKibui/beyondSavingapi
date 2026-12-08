@@ -11,6 +11,7 @@ services:
       STORAGE_ACCESS_KEY: ${STORAGE_ACCESS_KEY:-storageadmin}
       STORAGE_SECRET_KEY: ${STORAGE_SECRET_KEY:-storageadmin}
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+      AUTH_ALLOW_BEARER: ${AUTH_ALLOW_BEARER:-false}
       SUGGESTION_KEY_SECRET: ${SUGGESTION_KEY_SECRET:-dev-suggestion-secret-change-me}
       # ab-345: the API queues AI lookups and reports their status (it never
       # calls the model itself), so it needs to know AI is on.

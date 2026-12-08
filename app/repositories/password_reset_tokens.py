@@ -62,7 +62,7 @@ async def consume_password_reset_token(
                 return False
 
             await conn.execute(
-                "UPDATE users SET password_hash = $1, updated_at = now() WHERE id = $2",
+                "UPDATE users SET password_hash = $1, session_version = session_version + 1, updated_at = now() WHERE id = $2",
                 new_password_hash,
                 row["user_id"],
             )

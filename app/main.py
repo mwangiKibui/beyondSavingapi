@@ -76,7 +76,10 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="beyondSaving API", lifespan=lifespan)
 
-_cors_origins = [origin.strip() for origin in get_settings().cors_origins.split(",")]
+_cors_origins = [origin.strip() for origin in get_settings().cors_origins.split(",") if origin.strip()]
+if any("*" in origin for origin in _cors_origins):
+    raise ValueError("CORS_ORIGINS must contain exact origins")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,

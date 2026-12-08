@@ -8,20 +8,23 @@ from uuid import UUID
 
 import asyncpg
 import bcrypt
-import jwt
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import AfterValidator, BaseModel, EmailStr, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import get_settings
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
+from app.core.login_limits import LoginRateLimited, check_login_limit, clear_failed_logins
+from app.core.security import AuthContext, get_auth_context
+from app.core.sessions import bearer_allowed, clear_admin_session, clear_session, encode_session, set_session
+from app.repositories.impersonation_audit import end_impersonation_session
 from app.repositories.password_reset_tokens import (
     consume_password_reset_token,
     create_password_reset_token,
     is_password_reset_token_active,
 )
-from app.repositories.users import EmailAlreadyExists, create_user, get_user_by_email
+from app.repositories.users import EmailAlreadyExists, bump_session_version, create_user, get_user_by_email
 
 from app.services.email import send_password_reset_email
 
@@ -40,6 +43,7 @@ def validate_new_password(password: str) -> str:
 
 
 NewPassword = Annotated[str, Field(min_length=8, max_length=72), AfterValidator(validate_new_password)]
+DUMMY_PASSWORD_HASH = b"$2b$12$U9lJOp2c/e3./Ccdxpo7TOl4GCv9G2MDM8wRx/vebDfxq88HqSD66"
 INVALID_RESET_LINK = "Invalid or expired reset link"
 
 
@@ -62,7 +66,7 @@ class UserResponse(BaseModel):
 
 @router.post("/signup", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def signup(
-    payload: SignUpRequest, pool: asyncpg.Pool | None = Depends(get_pool)
+    payload: SignUpRequest, response: Response, pool: asyncpg.Pool | None = Depends(get_pool)
 ) -> dict:
     if pool is None:
         logger.error("Database pool unavailable")
@@ -70,7 +74,7 @@ async def signup(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=GENERIC_ERROR_MESSAGE
         )
 
-    password_hash = bcrypt.hashpw(payload.password.encode(), bcrypt.gensalt()).decode()
+    password_hash = (await run_in_threadpool(bcrypt.hashpw, payload.password.encode(), bcrypt.gensalt())).decode()
 
     try:
         user = await create_user(
@@ -84,7 +88,12 @@ async def signup(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="Email already registered"
         ) from exc
+    except Exception as exc:
+        logger.exception("Could not create user")
+        raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE) from exc
 
+    clear_admin_session(response)
+    set_session(response, *encode_session(user["id"], user["session_version"]))
     return user
 
 
@@ -93,41 +102,71 @@ class LoginRequest(BaseModel):
     password: str
 
 
-class TokenResponse(BaseModel):
-    access_token: str
-    token_type: str = "bearer"
-
-
-@router.post("/login", response_model=TokenResponse)
+@router.post("/login")
 async def login(
-    payload: LoginRequest, pool: asyncpg.Pool | None = Depends(get_pool)
-) -> TokenResponse:
+    payload: LoginRequest, request: Request, response: Response, pool: asyncpg.Pool | None = Depends(get_pool)
+) -> dict:
     if pool is None:
         logger.error("Database pool unavailable")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=GENERIC_ERROR_MESSAGE
         )
 
-    invalid_credentials = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password"
-    )
+    try:
+        ip = request.client.host if request.client else "unknown"
+        await check_login_limit(ip, payload.email)
+        user = await get_user_by_email(pool, payload.email)
+        password = payload.password.encode()
+        password_hash = user["password_hash"].encode() if user else DUMMY_PASSWORD_HASH
+        matches = len(password) <= 72 and await run_in_threadpool(bcrypt.checkpw, password, password_hash)
+        if user is None or not matches:
+            raise HTTPException(status_code=401, detail="Invalid email or password")
+        await clear_failed_logins(payload.email)
+    except LoginRateLimited as exc:
+        raise HTTPException(status_code=429, detail="Too many sign-in attempts. Try again later.") from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Could not complete sign-in")
+        raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE) from exc
 
-    user = await get_user_by_email(pool, payload.email)
-    if user is None or not bcrypt.checkpw(
-        payload.password.encode(), user["password_hash"].encode()
-    ):
-        # Same error either way - never reveal whether the email is registered.
-        raise invalid_credentials
+    token, csrf, max_age = encode_session(user["id"], user["session_version"])
+    clear_admin_session(response)
+    set_session(response, token, csrf, max_age)
+    if bearer_allowed():
+        return {"access_token": token, "token_type": "bearer"}
+    return {"ok": True}
 
-    settings = get_settings()
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=settings.jwt_expires_minutes)
-    token = jwt.encode(
-        {"sub": str(user["id"]), "exp": expires_at},
-        settings.jwt_secret,
-        algorithm=settings.jwt_algorithm,
-    )
 
-    return TokenResponse(access_token=token)
+@router.post("/logout", status_code=204)
+async def logout(
+    response: Response, ctx: AuthContext = Depends(get_auth_context),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> None:
+    if ctx.imp_session_id is not None:
+        try:
+            await end_impersonation_session(pool, session_id=ctx.imp_session_id)
+        except Exception as exc:
+            logger.exception("Could not end impersonation at logout")
+            raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE) from exc
+    clear_session(response)
+
+
+@router.post("/logout-all", status_code=204)
+async def logout_all(
+    response: Response, ctx: AuthContext = Depends(get_auth_context),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> None:
+    if ctx.impersonated_by is not None:
+        raise HTTPException(status_code=403, detail="Exit impersonation first")
+    if pool is None:
+        raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE)
+    try:
+        await bump_session_version(pool, ctx.user_id)
+    except Exception as exc:
+        logger.exception("Could not end all sessions")
+        raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE) from exc
+    clear_session(response)
 
 
 class PasswordResetRequest(BaseModel):
@@ -193,7 +232,7 @@ class PasswordResetConfirmRequest(PasswordResetTokenRequest):
 
 @router.post("/password-reset/confirm", response_model=PasswordResetResponse)
 async def confirm_password_reset(
-    payload: PasswordResetConfirmRequest, pool: asyncpg.Pool | None = Depends(get_pool)
+    payload: PasswordResetConfirmRequest, response: Response, pool: asyncpg.Pool | None = Depends(get_pool)
 ) -> PasswordResetResponse:
     if pool is None:
         logger.error("Database pool unavailable")
@@ -210,4 +249,5 @@ async def confirm_password_reset(
             status_code=status.HTTP_400_BAD_REQUEST, detail=INVALID_RESET_LINK
         )
 
+    clear_session(response)
     return PasswordResetResponse(message="Your password has been reset. You can now log in.")

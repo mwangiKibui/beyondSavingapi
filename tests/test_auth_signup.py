@@ -105,7 +105,7 @@ def test_signup_success(client, monkeypatch, fake_pool):
         "near_threshold": 0.80,
         "created_at": "2026-01-01T00:00:00+00:00",
     }
-    mock_create_user = AsyncMock(return_value=created)
+    mock_create_user = AsyncMock(return_value={**created, "session_version": 1})
     monkeypatch.setattr("app.api.auth.create_user", mock_create_user)
 
     response = client.post(
