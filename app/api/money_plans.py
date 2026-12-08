@@ -175,7 +175,6 @@ class CreateMoneyPlanEntryRequest(EntryDetails):
     entry_type: EntryType = "general"
     label: EntryLabel
     amount: EntryAmount | None = None
-    occurrences: Annotated[int, Field(ge=1, le=3660)] = 1
     category_id: UUID | None = None
     expected_date: date | None = None
     note: str | None = None
@@ -195,7 +194,6 @@ class UpdateMoneyPlanEntryRequest(EntryDetails):
     entry_type: EntryType | None = None
     label: EntryLabel | None = None
     amount: EntryAmount | None = None
-    occurrences: Annotated[int, Field(ge=1, le=3660)] | None = None
     category_id: UUID | None = None
     expected_date: date | None = None
     note: str | None = None
@@ -204,7 +202,7 @@ class UpdateMoneyPlanEntryRequest(EntryDetails):
     def check_changes(self) -> "UpdateMoneyPlanEntryRequest":
         if not self.model_fields_set:
             raise ValueError("Provide at least one field to update")
-        for name in self.model_fields_set & {"kind", "entry_type", "label", "amount", "occurrences"}:
+        for name in self.model_fields_set & {"kind", "entry_type", "label", "amount"}:
             if getattr(self, name) is None:
                 raise ValueError(f"{name} cannot be null")
         return self
@@ -217,7 +215,6 @@ class MoneyPlanEntryResponse(EntryDetails):
     entry_type: str
     label: str
     amount: Decimal
-    occurrences: int = 1
     category_id: UUID | None
     expected_date: date | None
     note: str | None

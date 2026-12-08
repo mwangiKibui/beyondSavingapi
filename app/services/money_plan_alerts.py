@@ -37,11 +37,11 @@ async def _evaluate_plan_alerts(conn: asyncpg.Connection, *, user_id: UUID | Non
             WHERE {plan_status("p.")} = 'active' AND cardinality(p.alert_category_ids) > 0
               AND ($1::uuid IS NULL OR p.user_id = $1)
         ), planned AS (
-            SELECT p.id, e.category_id, SUM(e.amount * e.occurrences) AS cap
+            SELECT p.id, e.category_id, SUM(e.amount) AS cap
             FROM active p JOIN money_plan_entries e ON e.plan_id = p.id
             WHERE e.kind = 'expense' AND e.entry_type = 'general' AND e.category_id = ANY(p.alert_category_ids)
             GROUP BY p.id, e.category_id
-            HAVING SUM(e.amount * e.occurrences) > 0
+            HAVING SUM(e.amount) > 0
         ), actual AS (
             SELECT p.id, a.category_id,
                    SUM(CASE {ALLOCATION_KIND_SQL}

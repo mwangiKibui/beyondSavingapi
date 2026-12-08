@@ -37,7 +37,7 @@ _DETAILS_BY_TYPE = {
     "saving": (*_INSTITUTION_FIELDS, *_SAVING_FIELDS),
     "loan_repayment": (*_INSTITUTION_FIELDS, *_LOAN_FIELDS),
 }
-_ENTRY_FIELDS = ("kind", "entry_type", "label", "amount", "occurrences", "category_id", "expected_date", "note", *_DETAIL_FIELDS)
+_ENTRY_FIELDS = ("kind", "entry_type", "label", "amount", "category_id", "expected_date", "note", *_DETAIL_FIELDS)
 _ENTRY_COLUMNS = "id, plan_id, " + ", ".join(_ENTRY_FIELDS) + ", sort_order, created_at, updated_at"
 
 
@@ -274,11 +274,11 @@ async def list_money_plans(
                p.created_at, p.updated_at, p.repeat_after_end, p.repeat_generated_at,
                {status_sql} AS status, {plan_status_since("p.")} AS status_since,
                COUNT(e.id) AS entry_count,
-               COALESCE(SUM(e.amount * e.occurrences) FILTER (WHERE e.kind = 'income'), 0.00) AS income,
-               COALESCE(SUM(e.amount * e.occurrences) FILTER (WHERE e.kind = 'expense' AND e.entry_type = 'general'), 0.00)
+               COALESCE(SUM(e.amount) FILTER (WHERE e.kind = 'income'), 0.00) AS income,
+               COALESCE(SUM(e.amount) FILTER (WHERE e.kind = 'expense' AND e.entry_type = 'general'), 0.00)
                    AS spending,
-               COALESCE(SUM(e.amount * e.occurrences) FILTER (WHERE e.entry_type = 'loan_repayment'), 0.00) AS loan_repayments,
-               COALESCE(SUM(e.amount * e.occurrences) FILTER (WHERE e.entry_type = 'saving'), 0.00) AS savings
+               COALESCE(SUM(e.amount) FILTER (WHERE e.entry_type = 'loan_repayment'), 0.00) AS loan_repayments,
+               COALESCE(SUM(e.amount) FILTER (WHERE e.entry_type = 'saving'), 0.00) AS savings
         FROM money_plans p
         LEFT JOIN money_plan_entries e ON e.plan_id = p.id
         WHERE p.user_id = $1
@@ -387,7 +387,7 @@ async def get_money_plan(
 
     totals = dict.fromkeys(("income", "spending", "savings", "loan_repayments"), Decimal("0.00"))
     for row in rows:
-        totals[plan_entry_bucket(row)] += row["amount"] * row["occurrences"]
+        totals[plan_entry_bucket(row)] += row["amount"]
     return {
         **plan,
         **actual_details,
@@ -502,7 +502,7 @@ async def add_money_plan_entries(
 
         prepared = []
         for fields in entries:
-            entry = {"entry_type": "general", "occurrences": 1, **fields}
+            entry = {"entry_type": "general", **fields}
             invalid = await _apply_loan_selection(
                 conn, user_id=user_id, plan_id=plan_id, updated=entry, changes=fields, previous={},
             )

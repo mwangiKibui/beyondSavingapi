@@ -130,8 +130,8 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
                        ARRAY[$2::uuid,$3::uuid], '{"app":{"80":"{category} is at {spent} of {cap}"}}') RETURNING id
             """, user, category, unselected)
             await pool.execute("""
-                INSERT INTO money_plan_entries(plan_id,kind,label,amount,category_id,occurrences)
-                VALUES ($1,'expense','Groceries',750,$2,2), ($1,'expense','Transport',1000,$3,2)
+                INSERT INTO money_plan_entries(plan_id,kind,label,amount,category_id)
+                VALUES ($1,'expense','Groceries',1500,$2), ($1,'expense','Transport',2000,$3)
             """, upload_plan, category, unselected)
             await spend(500, import_id=import_id)
             await spend(500, unselected, import_id=import_id)

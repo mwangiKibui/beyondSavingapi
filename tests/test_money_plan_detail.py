@@ -71,7 +71,7 @@ def test_detail_preserves_line_fields_and_computes_totals(detail_client):
     now = datetime.now(timezone.utc)
     rows = [
         dict(id=uuid4(), plan_id=plan_id, kind=kind, entry_type=subtype, label=label,
-             category_id=None, amount=Decimal(amount), occurrences=2 if label == "Rent" else 1, expected_date=now.date(), note="Monthly",
+             category_id=None, amount=Decimal(amount), expected_date=now.date(), note="Monthly",
              sort_order=idx, created_at=now, updated_at=now)
         for idx, (kind, subtype, label, amount) in enumerate([
             ("income", "general", "Salary", "10000.00"),
@@ -89,8 +89,8 @@ def test_detail_preserves_line_fields_and_computes_totals(detail_client):
     assert body["entries"][2]["expected_date"] == now.date().isoformat()
     assert body["entries"][2]["note"] == "Monthly"
     assert body["summary"] == {
-        "income": "10000.00", "spending": "6000.00", "loan_repayments": "1000.00", "savings": "500.09",
-        "left_over": "2499.91", "will_save": "3000.00", "save_rate": "30.00",
+        "income": "10000.00", "spending": "3000.00", "loan_repayments": "1000.00", "savings": "500.09",
+        "left_over": "5499.91", "will_save": "6000.00", "save_rate": "60.00",
     }
 
 
@@ -123,7 +123,7 @@ async def test_detail_postgres_orders_entries_and_matches_list_summary():
                    VALUES ($1, $2, $3, $4, $5, $6)""",
                 [(plan_id, "expense", "saving", "Emergency fund", Decimal("11.11"), 30),
                  (plan_id, "income", "general", "Salary", Decimal("10000.00"), 10),
-                 (plan_id, "expense", "general", "Rent", Decimal("6000.00"), 20),
+                 (plan_id, "expense", "general", "Rent", Decimal("3000.00"), 20),
                  (plan_id, "expense", "loan_repayment", "Repayment", Decimal("127.43"), 40)],
             )
         detail = await get_money_plan(pool, user_id=owner, plan_id=plan_id)

@@ -41,7 +41,7 @@ def build_plan_actual_report(plan: dict) -> dict:
             "label": row["label"],
             "kind": row["kind"],
             "entry_type": row["entry_type"],
-            **_comparison(row["amount"] * row.get("occurrences", 1), plan["entry_actuals"].get(row["id"])),
+            **_comparison(row["amount"], plan["entry_actuals"].get(row["id"])),
         }
         entries.append(entry)
 
