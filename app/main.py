@@ -18,6 +18,7 @@ from app.api import (
     admin_statement_layouts,
     auth,
     google_auth,
+    legal,
     budget_plans,
     categories,
     category_applies,
@@ -38,6 +39,7 @@ from app.api import (
     users,
 )
 from app.core.config import get_settings
+from app.core.errors import LegalConsentConflict
 from app.core.log_redaction import install_search_redaction
 from app.core.redis import get_redis
 from app.core.security import EmailVerificationRequired
@@ -85,6 +87,12 @@ async def email_verification_required(_request: Request, error: EmailVerificatio
     return JSONResponse(status_code=error.status_code, content={"code": "email_unverified", "detail": error.detail})
 
 
+
+@app.exception_handler(LegalConsentConflict)
+async def legal_consent_conflict(_request: Request, error: LegalConsentConflict) -> JSONResponse:
+    return JSONResponse(status_code=error.status_code, content={"code": "legal_documents_changed", "detail": error.detail})
+
+
 _cors_origins = [origin.strip() for origin in get_settings().cors_origins.split(",") if origin.strip()]
 if any("*" in origin for origin in _cors_origins):
     raise ValueError("CORS_ORIGINS must contain exact origins")
@@ -99,6 +107,7 @@ app.add_middleware(
 
 app.include_router(auth.router)
 app.include_router(google_auth.router)
+app.include_router(legal.router)
 app.include_router(accounts.router)
 app.include_router(loan_creation.router)
 app.include_router(admin.router)

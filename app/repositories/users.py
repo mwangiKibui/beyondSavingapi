@@ -4,6 +4,7 @@ import asyncpg
 import bcrypt
 
 from app.repositories.categories import seed_default_categories
+from app.repositories.legal import record_consent
 from app.repositories.transfer_reasons import seed_default_transfer_reasons
 
 
@@ -29,7 +30,8 @@ class IncorrectPassword(Exception):
 
 
 async def create_user(
-    pool: asyncpg.Pool, *, email: str, first_name: str, last_name: str, password_hash: str
+    pool: asyncpg.Pool, *, email: str, first_name: str, last_name: str, password_hash: str,
+    consent_document_ids: list[UUID] | None, ip: str | None, user_agent: str | None,
 ) -> dict:
     # One transaction: a new user always gets their default categories and
     # transfer reasons, or none of them exist - a signup that fails
@@ -51,6 +53,10 @@ async def create_user(
             except asyncpg.UniqueViolationError as exc:
                 raise EmailAlreadyExists(email) from exc
 
+            await record_consent(
+                conn, user_id=row["id"], method="signup_email", document_ids=consent_document_ids,
+                ip=ip, user_agent=user_agent,
+            )
             await seed_default_categories(conn, user_id=row["id"])
             await seed_default_transfer_reasons(conn, user_id=row["id"])
 
@@ -69,7 +75,14 @@ async def get_user_by_id(pool: asyncpg.Pool, user_id: UUID) -> dict | None:
     row = await pool.fetchrow(
         f"""
         SELECT id, email, first_name, last_name, default_currency, near_threshold, created_at, role, session_version,
-               {_VERIFICATION_FIELDS}
+               {_VERIFICATION_FIELDS},
+               EXISTS (
+                   SELECT 1 FROM legal_documents document
+                   WHERE document.is_current AND NOT EXISTS (
+                       SELECT 1 FROM user_consents consent
+                       WHERE consent.user_id = users.id AND consent.document_id = document.id
+                   )
+               ) AS needs_consent
         FROM users
         WHERE id = $1
         """,

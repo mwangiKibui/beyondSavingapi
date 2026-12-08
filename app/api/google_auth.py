@@ -1,6 +1,5 @@
 import json
 import logging
-from ipaddress import ip_address
 from typing import Literal
 from urllib.parse import urlencode
 from uuid import UUID
@@ -11,6 +10,7 @@ from fastapi.responses import RedirectResponse
 
 from app.core.config import Settings, get_settings
 from app.core.db import get_pool
+from app.core.request_metadata import request_metadata
 from app.core.security import get_auth_context
 from app.core.sessions import SESSION_COOKIE, clear_admin_session, decode_session, encode_session, set_session, set_session_cookie
 from app.repositories.google_auth import (
@@ -56,15 +56,9 @@ async def _audit(
 ) -> None:
     if pool is None:
         return
+    ip, user_agent = request_metadata(request)
     try:
-        ip = str(ip_address(request.client.host)) if request.client else None
-    except ValueError:
-        ip = None
-    try:
-        await audit_google_event(
-            pool, event, user_id=user_id, ip=ip, user_agent=request.headers.get("User-Agent", "")[:512] or None,
-            reason=reason,
-        )
+        await audit_google_event(pool, event, user_id=user_id, ip=ip, user_agent=user_agent, reason=reason)
     except Exception as exc:
         logger.warning("Could not record Google auth event (%s): %s", event, type(exc).__name__)
 
