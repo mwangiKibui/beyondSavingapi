@@ -40,6 +40,7 @@ class UserProfileResponse(BaseModel):
     created_at: datetime
     role: str
     impersonating: ImpersonationInfo | None = None
+    needs_consent: bool = False
     email_verified: bool = False
     verification_required_from: datetime | None = None
     verification_blocked: bool = False
@@ -103,6 +104,7 @@ async def get_me(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
         if ctx.impersonated_by is not None:
+            user["needs_consent"] = False
             admin = await get_user_by_id(pool, ctx.impersonated_by)
             if admin is not None:
                 user["impersonating"] = {

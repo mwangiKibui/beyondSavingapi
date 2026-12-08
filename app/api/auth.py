@@ -8,19 +8,21 @@ from uuid import UUID
 import asyncpg
 import bcrypt
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
-from pydantic import AfterValidator, BaseModel, EmailStr, Field
+from pydantic import AfterValidator, BaseModel, EmailStr, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from app.core.config import get_settings
 from app.core.db import get_pool
-from app.core.errors import GENERIC_ERROR_MESSAGE
+from app.core.errors import GENERIC_ERROR_MESSAGE, LegalConsentConflict
 from app.core.login_limits import LoginRateLimited, check_login_limit, clear_failed_logins
+from app.core.request_metadata import request_metadata
 from app.core.security import AuthContext, get_auth_context
 from app.core.sessions import bearer_allowed, clear_admin_session, clear_session, encode_session, set_session
 from app.repositories.email_verification import (
     VerificationRateLimited, consume_verification_token, issue_verification_token,
 )
 from app.repositories.impersonation_audit import end_impersonation_session
+from app.repositories.legal import LegalDocumentsChanged, LegalDocumentsUnavailable
 from app.repositories.password_reset_tokens import (
     consume_password_reset_token,
     create_password_reset_token,
@@ -55,6 +57,8 @@ class SignUpRequest(BaseModel):
     last_name: str = Field(min_length=1)
     email: EmailStr
     password: NewPassword
+    accept_terms: StrictBool
+    document_ids: list[UUID] | None = Field(default=None, min_length=2, max_length=2)
 
 
 class UserResponse(BaseModel):
@@ -69,8 +73,10 @@ class UserResponse(BaseModel):
 
 @router.post("/signup", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def signup(
-    payload: SignUpRequest, response: Response, background_tasks: BackgroundTasks, pool: asyncpg.Pool | None = Depends(get_pool)
+    payload: SignUpRequest, request: Request, response: Response, background_tasks: BackgroundTasks, pool: asyncpg.Pool | None = Depends(get_pool)
 ) -> dict:
+    if not payload.accept_terms:
+        raise HTTPException(status_code=422, detail="Accept the Terms and Privacy Policy to create your account")
     if pool is None:
         logger.error("Database pool unavailable")
         raise HTTPException(
@@ -79,6 +85,7 @@ async def signup(
 
     password_hash = (await run_in_threadpool(bcrypt.hashpw, payload.password.encode(), bcrypt.gensalt())).decode()
 
+    ip, user_agent = request_metadata(request)
     try:
         user = await create_user(
             pool,
@@ -86,7 +93,15 @@ async def signup(
             first_name=payload.first_name,
             last_name=payload.last_name,
             password_hash=password_hash,
+            consent_document_ids=payload.document_ids,
+            ip=ip,
+            user_agent=user_agent,
         )
+    except LegalDocumentsChanged as exc:
+        raise LegalConsentConflict() from exc
+    except LegalDocumentsUnavailable as exc:
+        logger.error("Current legal documents unavailable at sign-up")
+        raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE) from exc
     except EmailAlreadyExists as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="Email already registered"

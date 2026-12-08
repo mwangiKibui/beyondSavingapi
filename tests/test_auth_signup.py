@@ -32,6 +32,7 @@ def test_signup_rejects_invalid_email(client):
             "last_name": "User",
             "email": "not-an-email",
             "password": "Testword1",
+            "accept_terms": True,
         },
     )
     assert response.status_code == 422
@@ -40,7 +41,7 @@ def test_signup_rejects_invalid_email(client):
 def test_signup_rejects_missing_first_name(client):
     response = client.post(
         "/auth/signup",
-        json={"first_name": "", "last_name": "User", "email": "demo@example.com", "password": "Testword1"},
+        json={"first_name": "", "last_name": "User", "email": "demo@example.com", "password": "Testword1", "accept_terms": True},
     )
     assert response.status_code == 422
 
@@ -48,7 +49,7 @@ def test_signup_rejects_missing_first_name(client):
 def test_signup_rejects_missing_last_name(client):
     response = client.post(
         "/auth/signup",
-        json={"first_name": "Demo", "last_name": "", "email": "demo@example.com", "password": "Testword1"},
+        json={"first_name": "Demo", "last_name": "", "email": "demo@example.com", "password": "Testword1", "accept_terms": True},
     )
     assert response.status_code == 422
 
@@ -61,6 +62,7 @@ def test_signup_rejects_short_password(client):
             "last_name": "User",
             "email": "demo@example.com",
             "password": "short",
+            "accept_terms": True,
         },
     )
     assert response.status_code == 422
@@ -74,6 +76,7 @@ def test_signup_rejects_password_over_72_bytes(client):
             "last_name": "User",
             "email": "demo@example.com",
             "password": "x" * 73,
+            "accept_terms": True,
         },
     )
     assert response.status_code == 422
@@ -90,6 +93,7 @@ def test_signup_returns_503_when_db_unreachable(client):
             "last_name": "User",
             "email": "demo@example.com",
             "password": "Testword1",
+            "accept_terms": True,
         },
     )
     assert response.status_code == 503
@@ -118,6 +122,7 @@ def test_signup_success(client, monkeypatch, fake_pool):
             "last_name": "User",
             "email": "demo@example.com",
             "password": "Testword1",
+            "accept_terms": True,
         },
     )
 
@@ -145,7 +150,16 @@ def test_signup_duplicate_email_returns_409(client, monkeypatch, fake_pool):
             "last_name": "User",
             "email": "demo@example.com",
             "password": "Testword1",
+            "accept_terms": True,
         },
     )
 
     assert response.status_code == 409
+
+
+@pytest.mark.parametrize("accept_terms", [None, False, "true"])
+def test_signup_requires_explicit_legal_acceptance(client, accept_terms):
+    payload = {"first_name": "Test", "last_name": "Person", "email": "test@example.com", "password": "Testword1"}
+    if accept_terms is not None:
+        payload["accept_terms"] = accept_terms
+    assert client.post("/auth/signup", json=payload).status_code == 422
