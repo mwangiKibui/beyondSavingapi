@@ -214,3 +214,26 @@ verification grace period. Migration 072 gives existing users 14 days from
 when it ran. Check that account email delivery works before rolling out this
 API, especially for existing users whose migration grace period has elapsed.
 Confirmation links expire after 24 hours and can only be used once.
+
+
+### Google sign-in API
+
+Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REDIRECT_URI`
+in the API environment. Register the exact callback URL in the Google Web
+client. It must use the browser-facing UI origin and the
+`/api/backend/auth/google/callback` path. For the default local UI, use
+`http://localhost:3000/api/backend/auth/google/callback`. Logging in through
+the UI origin keeps the OAuth and session cookies on the same host.
+Production uses HTTPS and requires migrations 072 and 073.
+
+With the API and the UI proxy running, open
+`http://localhost:3000/api/backend/auth/google/start`. A linked regular
+account lands on the dashboard. A matching password account is redirected to
+`/connect-google` and a new account to `/signup/google`. Those screens,
+pending ticket redemption and the Settings password prompt are separate
+tickets. The Settings endpoint should issue `create_link_grant` only after
+checking the current password. Pending flows expire after 10 minutes. Google
+access and refresh tokens are not stored.
+
+The automated tests use a local signing key and a mocked Google token endpoint.
+They do not require Google credentials.

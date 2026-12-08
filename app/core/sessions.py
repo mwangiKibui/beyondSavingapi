@@ -19,13 +19,15 @@ def bearer_allowed() -> bool:
 
 
 def encode_session(
-    user_id: UUID, version: int, *, impersonation: dict | None = None, csrf: str | None = None
+    user_id: UUID, version: int, *, impersonation: dict | None = None, csrf: str | None = None,
+    method: str = "password",
 ) -> tuple[str, str, int]:
     settings = get_settings()
     minutes = settings.jwt_expires_minutes if impersonation is None else settings.jwt_impersonation_expires_minutes
     csrf = csrf or secrets.token_urlsafe(32)
     claims = {
         "sub": str(user_id),
+        "method": method,
         "sv": version,
         "csrf": csrf,
         "exp": datetime.now(timezone.utc) + timedelta(minutes=minutes),

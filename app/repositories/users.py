@@ -80,7 +80,7 @@ async def get_user_by_id(pool: asyncpg.Pool, user_id: UUID) -> dict | None:
 
 async def get_cookie_session_user(pool: asyncpg.Pool, user_id: UUID) -> asyncpg.Record | None:
     return await pool.fetchrow(
-        f"SELECT session_version, {_VERIFICATION_FIELDS} FROM users WHERE id = $1",
+        f"SELECT session_version, role, {_VERIFICATION_FIELDS} FROM users WHERE id = $1",
         user_id,
     )
 

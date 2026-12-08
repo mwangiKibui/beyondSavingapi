@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     seed_builtin_profiles: bool = True
     jwt_secret: str
     auth_allow_bearer: bool = False
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = ""
     jwt_algorithm: str = "HS256"
     # Keys the HMAC that hashes private category-suggestion keys (account
     # references, people on transfers) before they're stored (ab-253).

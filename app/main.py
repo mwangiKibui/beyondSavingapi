@@ -17,6 +17,7 @@ from app.api import (
     admin_saving_tips,
     admin_statement_layouts,
     auth,
+    google_auth,
     budget_plans,
     categories,
     category_applies,
@@ -97,6 +98,7 @@ app.add_middleware(
 )
 
 app.include_router(auth.router)
+app.include_router(google_auth.router)
 app.include_router(accounts.router)
 app.include_router(loan_creation.router)
 app.include_router(admin.router)
