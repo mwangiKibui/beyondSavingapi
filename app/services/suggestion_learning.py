@@ -32,6 +32,7 @@ class ConfirmedRow:
     category_name: str
     label: str | None = None
     user_entered_paybill: str | None = None
+    loan_id: UUID | None = None
 
 
 @dataclass
@@ -53,6 +54,7 @@ OTHER_CATEGORY = "other"
 
 def plan_learning(rows: list[ConfirmedRow], directory: Directory) -> Learning:
     rules: dict[tuple, dict] = {}
+    loans: dict[tuple, set[UUID]] = {}
     labels: dict[tuple, dict] = {}
     merchant: dict[tuple, Counter] = {}
     numbers: dict[tuple, Counter] = {}
@@ -64,13 +66,16 @@ def plan_learning(rows: list[ConfirmedRow], directory: Directory) -> Learning:
             continue
         kind, value, provider = rk
 
+        identity = (kind, value, provider, key.account_hash, r.direction, r.category_id)
         rule = rules.setdefault(
-            (kind, value, provider, key.account_hash, r.direction, r.category_id),
+            identity,
             {"key_kind": kind, "key_value": value, "provider": provider, "account_hash": key.account_hash,
              "direction": r.direction, "category_id": r.category_id, "times": 0, "total": 0.0},
         )
         rule["times"] += 1
         rule["total"] += float(r.amount)
+        if r.loan_id is not None:
+            loans.setdefault(identity, set()).add(r.loan_id)
 
         if r.label or r.user_entered_paybill:
             entry = labels.setdefault(
@@ -90,6 +95,9 @@ def plan_learning(rows: list[ConfirmedRow], directory: Directory) -> Learning:
             merchant.setdefault((key.name, r.direction), Counter())[r.category_name] += 1
         if number_key:
             numbers.setdefault((key.number_kind, key.number, r.direction), Counter())[r.category_name] += 1
+
+    for identity, choices in loans.items():
+        rules[identity]["loan_id"] = next(iter(choices)) if len(choices) == 1 else None
 
     return Learning(
         rules=list(rules.values()),

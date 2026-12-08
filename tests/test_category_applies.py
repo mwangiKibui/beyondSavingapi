@@ -38,6 +38,7 @@ def db(monkeypatch):
         "get_directory": AsyncMock(return_value=Directory.from_rows([], blocked=[])),
         "get_learned_names": AsyncMock(return_value={}),
         "get_user_rules": AsyncMock(return_value=[]),
+        "get_active_import_loans": AsyncMock(return_value=[]),
         "get_user_categories": AsyncMock(return_value=[GROCERIES, SALARY]),
         "get_shared_votes": AsyncMock(return_value={}),
         "get_user_transfer_reasons": AsyncMock(return_value=[]),

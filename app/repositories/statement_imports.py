@@ -374,9 +374,45 @@ async def soft_delete_import(pool: asyncpg.Pool, *, import_id: UUID) -> int | No
         return int(removed.split()[-1])
 
 
-async def accept_handled_rows(pool: asyncpg.Pool, *, transaction_ids: list[UUID]) -> int:
+async def accept_handled_rows(
+    pool: asyncpg.Pool, *, transaction_ids: list[UUID],
+    loan_presets: dict[UUID, dict] | None = None, user_id: UUID | None = None,
+) -> int:
     """ab-335: accepts rows handled at import. Callers pass only the
     upload's own handled rows (checked against its review)."""
+    if loan_presets:
+        return await pool.fetchval(
+            """
+            WITH presets AS (
+                SELECT * FROM unnest($2::uuid[], $3::uuid[], $4::text[]) AS p(transaction_id, loan_id, loan_role)
+            ), accepted AS (
+                UPDATE transactions SET handling_accepted_at = now()
+                WHERE id = ANY($1::uuid[]) AND handled_as IS NOT NULL AND handling_accepted_at IS NULL
+                RETURNING id, handled_as, direction, currency, account_id, sub_ledger_id
+            ), linked AS (
+                UPDATE allocations al SET loan_id = p.loan_id, loan_role = p.loan_role
+                FROM accepted t
+                JOIN presets p ON p.transaction_id = t.id
+                JOIN loans l ON l.id = p.loan_id AND l.user_id = $5 AND l.status = 'active' AND l.currency = t.currency
+                WHERE al.transaction_id = t.id AND t.handled_as = 'loan' AND al.loan_id IS NULL
+                  AND (SELECT count(*) FROM allocations a WHERE a.transaction_id = t.id) = 1
+                  AND (
+                    (p.loan_role = 'repayment' AND l.kind = 'loan' AND t.direction = 'out'
+                      AND EXISTS (SELECT 1 FROM categories c WHERE c.id = al.category_id AND c.user_id = $5
+                                  AND (c.entry_type = 'loan_repayment'
+                                       OR (c.is_default AND c.name = 'Loan Repayment' AND c.type = 'expense'))))
+                    OR (p.loan_role IN ('payout', 'overdraft_repayment') AND l.kind = 'overdraft'
+                        AND t.direction = CASE WHEN p.loan_role = 'payout' THEN 'in' ELSE 'out' END
+                        AND al.category_id IS NULL AND l.linked_account_id = t.account_id
+                        AND l.linked_sub_ledger_id IS NOT DISTINCT FROM t.sub_ledger_id)
+                  )
+                RETURNING al.id
+            )
+            SELECT count(*) FROM accepted
+            """,
+            transaction_ids, list(loan_presets), [p["loan_id"] for p in loan_presets.values()],
+            [p["loan_role"] for p in loan_presets.values()], user_id,
+        )
     status = await pool.execute(
         """
         UPDATE transactions SET handling_accepted_at = now()

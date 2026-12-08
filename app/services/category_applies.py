@@ -26,6 +26,7 @@ from app.repositories.category_suggestions import (
     get_shared_votes,
     get_user_categories,
     get_user_rules,
+    get_active_import_loans,
     learn_rules,
     set_person_label,
     set_preferred_rules,
@@ -89,6 +90,7 @@ from app.services.payee_groups import (
     payee_group_key,
 )
 from app.services.plan_entry_links import suggest_upload_plan_entries, split_link_kind, validate_open_plan_link, validate_plan_entry_link
+from app.services.import_loan_suggestions import suggest_import_loans
 from app.services.suggestion_learning import ConfirmedRow, plan_learning
 
 
@@ -210,7 +212,7 @@ def _is_transfer(g: ApplyGroup) -> bool:
 
 
 async def load_suggestions(
-    conn: asyncpg.Connection | asyncpg.Pool, *, user_id: UUID, rows: list[dict], keys: dict[UUID, RowKey]
+    conn: asyncpg.Connection | asyncpg.Pool, *, user_id: UUID, rows: list[dict], keys: dict[UUID, RowKey], include_loans: bool = False,
 ) -> tuple[dict[UUID, RowKey], dict[UUID, dict], list[dict], Directory]:
     """The review's suggestion pipeline (ab-253) for any set of the user's
     rows: learned names, the user's rules, others' picks, the shared list.
@@ -231,6 +233,13 @@ async def load_suggestions(
         rows, keys=keys, rules=rules, directory=directory, categories=categories, shared_votes=votes,
         keywords=keywords, reasons=reasons, owner=owner, ai=ai,
     )
+    if include_loans:
+        loans = await get_active_import_loans(conn, user_id=user_id)
+        presets = suggest_import_loans(
+            rows, keys=keys, rules=rules, directory=directory, categories=categories, preview=preview, loans=loans,
+        )
+        for row in preview:
+            row["suggested_loan"] = presets.get(row["transaction_id"])
     return keys, {p["transaction_id"]: p for p in preview}, categories, directory
 
 
@@ -386,8 +395,12 @@ async def apply_groups(
             if len(g.label.strip()) > 40:
                 raise AllocationRejected(422, "Keep the name to 40 characters")
 
-    keys, preview, categories, directory = await load_suggestions(conn, user_id=user_id, rows=rows, keys=raw_keys)
+    include_loans = statement_import is not None and any(g.use_suggestion for g in groups)
+    keys, preview, categories, directory = await load_suggestions(
+        conn, user_id=user_id, rows=rows, keys=raw_keys, **({"include_loans": True} if include_loans else {}),
+    )
     groups = [_normalise(g, by_id[g.transaction_ids[0]]) for g in groups]
+    groups, group_keys = _split_by_suggestion(groups, group_keys, preview)
     loans = await owned_loans(conn, user_id, {g.loan_id for g in groups if g.loan_id})
     for g in groups:
         if g.loan_id:
@@ -396,7 +409,6 @@ async def apply_groups(
                               retained=g.loan_id in (prior_loans[tid], g.retained_loan_id))
                 if by_id[tid]["amount"] <= 0:
                     raise AllocationRejected(422, "Choose a payment greater than zero.")
-    groups, group_keys = _split_by_suggestion(groups, group_keys, preview)
     by_cat_id = {c["id"]: c for c in categories}
     by_name = {_name_key(c["name"], c["type"]): c for c in categories}
 
@@ -570,7 +582,7 @@ async def apply_groups(
             else:
                 await _remember(conn, user_id=user_id, rows=allocatable, keys=keys, directory=directory,
                                 category=category, per_line=g.per_line, preview=preview,
-                                learn_softly=g.learn_softly)
+                                learn_softly=g.learn_softly, loan_id=g.loan_id if g.loan_role == "repayment" else None)
             remembered.append(len(results))
             if g.label is not None:
                 await _save_person_label(conn, user_id=user_id, rows=allocatable, keys=keys, directory=directory,
@@ -703,10 +715,12 @@ def _split_by_suggestion(groups: list[ApplyGroup], group_keys: list[str], previe
             s = own[t] or fallback
             if s is None:
                 raise AllocationRejected(422, "One of the groups has no suggestion")
-            sid = _suggestion_id(s)
+            preset = preview.get(t, {}).get("suggested_loan")
+            lid = preset["loan_id"] if preset and preset["loan_role"] == "repayment" else None
+            sid = (_suggestion_id(s), lid)
             split.setdefault(sid, (s, []))[1].append(t)
         main = fallback and _suggestion_id(fallback)
-        for sid, (s, ids) in split.items():
+        for (sid, loan_id), (s, ids) in split.items():
             # Only the group's main category becomes the payee's default;
             # the others learn as line choices (no forced top, no vote).
             minority = len(split) > 1 and sid != main
@@ -719,6 +733,7 @@ def _split_by_suggestion(groups: list[ApplyGroup], group_keys: list[str], previe
             given = g.other_sub_ledger_id is not None or g.other_account_id is not None or g.new_account is not None or g.someone_else_name
             out_groups.append(replace(g, transaction_ids=ids, suggestion=s, per_line=g.per_line or minority,
                                       learn_softly=minority,
+                                      **({"loan_id": loan_id, "loan_role": "repayment"} if loan_id else {}),
                                       **({} if given else destination)))
             out_keys.append(gk)
     return out_groups, out_keys
@@ -775,7 +790,7 @@ async def _snapshot(conn, *, user_id: UUID, rows: list[dict], keys: dict, direct
 
 async def _remember(conn, *, user_id: UUID, rows: list[dict], keys: dict, directory: Directory,
                     category: dict, per_line: bool = False, preview: dict | None = None,
-                    learn_softly: bool = False) -> None:
+                    learn_softly: bool = False, loan_id: UUID | None = None) -> None:
     """Top saved choice per payee key (one per account reference), plus
     the shared votes a confirm would cast for business payees, plus the
     user's choice for any description keyword the rows matched (ab-290)."""
@@ -792,6 +807,7 @@ async def _remember(conn, *, user_id: UUID, rows: list[dict], keys: dict, direct
         preferences[k] = {
             "key_kind": rk[0], "key_value": rk[1], "provider": rk[2], "account_hash": key.account_hash,
             "direction": r["direction"], "category_id": category["id"],
+            **({"loan_id": loan_id} if loan_id else {}),
         }
         amounts.setdefault(k, []).append(float(r["amount"]))
     for k, p in preferences.items():

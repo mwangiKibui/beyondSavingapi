@@ -268,7 +268,7 @@ async def get_rule_rows(conn: asyncpg.Connection, *, user_id: UUID, rule_keys: l
     rows = await conn.fetch(
         """
         SELECT r.key_kind, r.key_value, r.provider, r.account_hash, r.direction, r.category_id,
-               r.transfer_reason_id, r.source_account_id, r.source_sub_ledger_id,
+               r.transfer_reason_id, r.source_account_id, r.source_sub_ledger_id, r.loan_id,
                r.label, r.user_entered_paybill, r.times_used, r.avg_amount, r.last_used_at
         FROM user_category_rules r
         JOIN unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
@@ -351,11 +351,12 @@ async def restore_snapshot(conn: asyncpg.Connection, *, user_id: UUID, snapshot:
             INSERT INTO user_category_rules
                 (user_id, key_kind, key_value, provider, account_hash, direction, category_id, label,
                  user_entered_paybill, times_used, avg_amount, last_used_at, transfer_reason_id,
-                 source_account_id, source_sub_ledger_id)
+                 source_account_id, source_sub_ledger_id, loan_id)
             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                    (SELECT id FROM accounts WHERE id = $14 AND user_id = $1),
                    (SELECT sl.id FROM sub_ledgers sl JOIN accounts a ON a.id = sl.account_id
-                    WHERE sl.id = $15 AND a.user_id = $1)
+                    WHERE sl.id = $15 AND a.user_id = $1),
+                   (SELECT id FROM loans WHERE id = $16 AND user_id = $1)
             WHERE EXISTS (SELECT 1 FROM categories c WHERE c.id = $7 AND c.user_id = $1)
                OR EXISTS (SELECT 1 FROM transfer_reasons t WHERE t.id = $13 AND t.user_id = $1)
             """,
@@ -364,7 +365,7 @@ async def restore_snapshot(conn: asyncpg.Connection, *, user_id: UUID, snapshot:
                  _uuid(r.get("category_id")), r["label"], r["user_entered_paybill"], r["times_used"],
                  Decimal(r["avg_amount"]) if r["avg_amount"] is not None else None,
                  datetime.fromisoformat(r["last_used_at"]), _uuid(r.get("transfer_reason_id")),
-                 _uuid(r.get("source_account_id")), _uuid(r.get("source_sub_ledger_id")))
+                 _uuid(r.get("source_account_id")), _uuid(r.get("source_sub_ledger_id")), _uuid(r.get("loan_id")))
                 for r in rules
             ],
         )

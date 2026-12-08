@@ -312,3 +312,147 @@ async def test_zero_fuliza_opening_and_reactivation(loan_client):
     assert (await client.patch(f"/loans/{facility_id}", json={"status": "closed"})).status_code == 200
     assert (await client.post("/loans", json=terms)).status_code == 201
     assert (await client.patch(f"/loans/{facility_id}", json={"status": "active"})).status_code == 409
+
+
+async def _parsed_upload(conn, account, *lines):
+    import_id = await conn.fetchval(
+        """INSERT INTO statement_imports (account_id, file_name, storage_key, status)
+           VALUES ($1, 'redacted.pdf', $2, 'parsed') RETURNING id""", account, str(uuid4())
+    )
+    transaction_ids = []
+    for description, direction, amount in lines:
+        transaction_ids.append(await conn.fetchval(
+            """INSERT INTO transactions
+                   (account_id, import_id, source, amount, direction, currency, txn_date, description)
+               VALUES ($1, $2, 'statement', $3, $4, 'KES', CURRENT_DATE, $5) RETURNING id""",
+            account, import_id, amount, direction, description,
+        ))
+    return import_id, transaction_ids
+
+
+async def test_import_confirmation_remembers_loan_and_rejects_foreign_links(loan_client):
+    client, conn, user, loan, cash, _ = loan_client
+    await conn.execute("UPDATE accounts SET provider = 'NCBA Bank' WHERE id = $1", cash)
+    category = await conn.fetchval("SELECT id FROM categories WHERE user_id = $1 AND name = 'Loan Repayment'", user)
+    other_user = await conn.fetchval(
+        """INSERT INTO users(email,first_name,last_name,password_hash)
+           VALUES($1,'Other','Test','unusable') RETURNING id""", f"other-{uuid4()}@example.com",
+    )
+    other_cash = await conn.fetchval(
+        "INSERT INTO accounts(user_id,account_type,nickname,account_number) VALUES($1,'bank','Test',$2) RETURNING id",
+        other_user, str(uuid4()),
+    )
+    other_loan = await conn.fetchval(
+        """INSERT INTO loans_all(user_id,kind,amount,lender_other,linked_account_id)
+           VALUES($1,'loan',60000,'Test lender',$2) RETURNING id""", other_user, other_cash,
+    )
+
+    description = "AA Loan Repayment 991122"
+    first, (payment_id,) = await _parsed_upload(conn, cash, (description, "out", 5000))
+    confirm = f"/statement-imports/{first}/confirm"
+
+    def body(loan_id):
+        return {"items": [{"transaction_id": str(payment_id), "category_id": str(category), "loan_id": str(loan_id)}]}
+
+    rejection = await client.post(confirm, json=body(other_loan))
+    assert rejection.status_code == 422
+    assert not await conn.fetchval("SELECT id FROM allocations WHERE transaction_id = $1", payment_id)
+    success = await client.post(confirm, json=body(loan))
+    assert success.status_code == 200, success.text
+    saved = await conn.fetchrow("SELECT loan_id, loan_role FROM allocations WHERE transaction_id = $1", payment_id)
+    assert (str(saved["loan_id"]), saved["loan_role"]) == (loan, "repayment")
+
+    await conn.execute(
+        """INSERT INTO loans_all(user_id,kind,amount,instalment,lender_other,linked_account_id)
+           VALUES($1,'loan',60000,5000,'Test lender',$2)""", user, cash,
+    )
+    second, _ = await _parsed_upload(conn, cash, (description, "out", 4900))
+    preview = await client.get(f"/statement-imports/{second}/preview")
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["handled"][0]["suggested_loan"] == {
+        "loan_id": loan, "loan_name": "Test lender", "loan_role": "repayment",
+    }
+
+    await conn.execute("UPDATE loans_all SET status = 'closed' WHERE id = $1::text::uuid", loan)
+    closed = await client.get(f"/statement-imports/{second}/preview")
+    assert closed.json()["handled"][0]["suggested_loan"] is None
+    assert closed.json()["handled"][0]["category_name"] == "Loan Repayment"
+    await conn.execute("UPDATE loans_all SET deleted_at = now() WHERE id = $1::text::uuid", loan)
+    assert (await client.get(f"/statement-imports/{second}/preview")).json()["handled"][0]["suggested_loan"] is None
+    # A hard purge needs to release the allocation's existing role constraint first.
+    await conn.execute("DELETE FROM allocations WHERE transaction_id = $1", payment_id)
+    await conn.execute("DELETE FROM loans_all WHERE id = $1::text::uuid", loan)
+    rule = await conn.fetchrow("SELECT category_id, loan_id FROM user_category_rules WHERE user_id = $1", user)
+    assert rule["category_id"] == category and rule["loan_id"] is None
+
+
+async def test_fuliza_presets_only_link_the_draw_and_repayment_on_accept(loan_client):
+    client, conn, user, _, _, _ = loan_client
+    cash = await conn.fetchval(
+        """INSERT INTO accounts(user_id,account_type,nickname,account_number,provider)
+           VALUES($1,'mobile_money','Test M-Pesa',$2,'M-Pesa') RETURNING id""", user, str(uuid4())
+    )
+    fuliza_id = await conn.fetchval(
+        """INSERT INTO loans_all(user_id,kind,amount,lender_other,linked_account_id)
+           VALUES($1,'overdraft',6000,'Fuliza',$2) RETURNING id""", user, cash,
+    )
+    upload, payment_ids = await _parsed_upload(
+        conn, cash, ("OverDraft of Credit Party", "in", 100), ("OD Loan Repayment to 991122", "out", 150),
+        ("Merchant Payment Fuliza M-Pesa to 991122 - EXAMPLE SHOP", "out", 120),
+    )
+    preview = await client.get(f"/statement-imports/{upload}/preview")
+    assert preview.status_code == 200, preview.text
+    rows = {r["transaction_id"]: r for r in preview.json()["handled"]}
+    for tid, role in zip(payment_ids[:2], ("payout", "overdraft_repayment")):
+        assert rows[str(tid)]["category_name"] is None
+        assert rows[str(tid)]["suggested_loan"] == {
+            "loan_id": str(fuliza_id), "loan_name": "Fuliza", "loan_role": role,
+        }
+
+    list_groups = f"/statement-imports/{upload}/groups?tab=all"
+    expected = dict(zip(map(str, payment_ids[:2]), ("overdraft_draw", "overdraft_repayment")))
+
+    async def overdraft_kinds():
+        response = await client.get(list_groups)
+        assert response.status_code == 200, response.text
+        return {r["rows"][0]["transaction_id"]: r["overdraft_kind"]
+                for r in response.json()["items"] if r["overdraft_kind"]}
+
+    assert await overdraft_kinds() == expected
+    result = await client.post(f"/statement-imports/{upload}/handled/accept", json={})
+    assert await overdraft_kinds() == expected
+    assert result.status_code == 200, result.text
+    saved = await conn.fetch(
+        "SELECT loan_id, loan_role, category_id FROM allocations WHERE transaction_id = ANY($1)", payment_ids,
+    )
+    assert {(r["loan_id"], r["loan_role"], r["category_id"]) for r in saved} == {
+        (fuliza_id, "payout", None), (fuliza_id, "overdraft_repayment", None),
+    }
+
+
+async def test_import_suggests_a_single_lender_and_amount_and_remembers_handled_edits(loan_client):
+    client, conn, user, loan, cash, _ = loan_client
+    await conn.execute("UPDATE accounts SET provider = 'NCBA Bank' WHERE id = $1", cash)
+    await conn.execute("UPDATE loans_all SET lender_other = 'NCBA Bank', instalment = 5000 WHERE id = $1::text::uuid", loan)
+    description = "AA Loan Repayment 991122"
+    first, (payment_id,) = await _parsed_upload(conn, cash, (description, "out", 5000))
+
+    async def suggested_loan(import_id):
+        response = await client.get(f"/statement-imports/{import_id}/preview")
+        assert response.status_code == 200, response.text
+        return response.json()["handled"][0]["suggested_loan"]
+
+    assert (await suggested_loan(first))["loan_id"] == loan
+    other = await conn.fetchval(
+        """INSERT INTO loans_all(user_id,kind,amount,instalment,lender_other,linked_account_id)
+           VALUES($1,'loan',60000,4000,'NCBA Bank',$2) RETURNING id""", user, cash,
+    )
+    # The other active loan is at the same lender, even though its instalment differs.
+    assert await suggested_loan(first) is None
+    category = await conn.fetchval("SELECT id FROM categories WHERE user_id = $1 AND name = 'Loan Repayment'", user)
+    result = await client.put(f"/transactions/{payment_id}/handling/category", json={
+        "category_id": str(category), "loan_id": str(other), "loan_role": "repayment",
+    })
+    assert result.status_code == 200, result.text
+    followup, _ = await _parsed_upload(conn, cash, (description, "out", 4900))
+    assert (await suggested_loan(followup))["loan_id"] == str(other)

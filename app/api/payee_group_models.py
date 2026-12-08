@@ -27,7 +27,14 @@ class GroupPlanAllocation(BaseModel):
     money_plan_id: UUID | None = None
 
 
+class ImportLoanSuggestion(BaseModel):
+    loan_id: UUID
+    loan_name: str
+    loan_role: Literal["repayment", "payout", "overdraft_repayment"]
+
+
 class GroupRow(BaseModel):
+    suggested_loan: ImportLoanSuggestion | None = None
     plan_allocations: list[GroupPlanAllocation] = Field(default_factory=list)
     money_plan_entry_id: UUID | None = None
     money_plan_id: UUID | None = None
@@ -94,6 +101,8 @@ class GroupSuggestion(BaseModel):
 
 
 class PayeeGroup(BaseModel):
+    overdraft_kind: Literal["overdraft_draw", "overdraft_repayment"] | None = None
+    suggested_loan: ImportLoanSuggestion | None = None
     money_plan_entry_id: UUID | None = None
     money_plan_id: UUID | None = None
     loan_id: UUID | None = None

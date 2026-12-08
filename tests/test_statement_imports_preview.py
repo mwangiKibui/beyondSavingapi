@@ -63,6 +63,7 @@ def patch_reads(monkeypatch, *, imp=None, rows=(), rules=(), directory=(), categ
         "get_import_for_preview": AsyncMock(return_value=imp),
         "get_import_rows": AsyncMock(return_value=list(rows)),
         "get_user_rules": AsyncMock(return_value=list(rules)),
+        "get_active_import_loans": AsyncMock(return_value=[]),
         "get_directory": AsyncMock(return_value=Directory.from_rows(list(directory), blocked=[])),
         "get_user_categories": AsyncMock(return_value=list(categories)),
         "get_shared_votes": AsyncMock(return_value=dict(shared_votes or {})),

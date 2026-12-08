@@ -146,6 +146,7 @@ def review(monkeypatch):
             "get_import_for_preview": AsyncMock(return_value=import_row()),
             "get_import_rows": AsyncMock(return_value=rows),
             "get_user_rules": AsyncMock(return_value=list(rules)),
+            "get_active_import_loans": AsyncMock(return_value=[]),
             "get_directory": AsyncMock(return_value=Directory.from_rows([], blocked=[])),
             "get_user_categories": AsyncMock(return_value=[GROCERIES]),
             "get_shared_votes": AsyncMock(return_value={}),

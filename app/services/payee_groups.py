@@ -236,6 +236,11 @@ def build_groups(
             "suggestion": group_suggestion([preview.get(r["id"], {}).get("suggestion") for r in members]),
             # ab-345: some open row still waits on an AI answer.
             "ai_missing": any(preview.get(r["id"], {}).get("ai_missing") for r in members),
+            "overdraft_kind": (
+                key.row_kind if _handled_at_import(latest)
+                and key.row_kind in ("overdraft_draw", "overdraft_repayment") else None
+            ),
+            "suggested_loan": _same([r.get("suggested_loan") for r in members]),
             "loan_id": _same([r.get("loan_id") for r in members]),
             "loan_role": _same([r.get("loan_role") for r in members]),
             "money_plan_entry_id": _same([r.get("money_plan_entry_id") for r in members]),
@@ -273,6 +278,7 @@ def build_groups(
                     "file_name": r.get("file_name"),
                     "imported_at": r.get("import_created_at"),
                     "status": statuses[i] if with_status else None,
+                    "suggested_loan": r.get("suggested_loan"),
                     "loan_id": r.get("loan_id"), "loan_role": r.get("loan_role"),
                     "money_plan_entry_id": r.get("money_plan_entry_id"),
                     "money_plan_id": r.get("money_plan_id"),
