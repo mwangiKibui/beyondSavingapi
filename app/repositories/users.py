@@ -5,6 +5,8 @@ import bcrypt
 
 from app.repositories.categories import seed_default_categories
 from app.repositories.legal import record_consent
+from app.repositories.google_auth import insert_google_identity
+from app.services.google_oauth import GoogleProfile
 from app.repositories.transfer_reasons import seed_default_transfer_reasons
 
 
@@ -32,6 +34,7 @@ class IncorrectPassword(Exception):
 async def create_user(
     pool: asyncpg.Pool, *, email: str, first_name: str, last_name: str, password_hash: str,
     consent_document_ids: list[UUID] | None, ip: str | None, user_agent: str | None,
+    google: GoogleProfile | None = None,
 ) -> dict:
     # One transaction: a new user always gets their default categories and
     # transfer reasons, or none of them exist - a signup that fails
@@ -41,20 +44,23 @@ async def create_user(
             try:
                 row = await conn.fetchrow(
                     """
-                    INSERT INTO users (email, first_name, last_name, password_hash, verification_required_from)
-                    VALUES ($1, $2, $3, $4, now() + interval '7 days')
+                    INSERT INTO users (email, first_name, last_name, password_hash, verification_required_from, email_verified_at)
+                    VALUES ($1, $2, $3, $4, now() + interval '7 days', CASE WHEN $5 THEN now() END)
                     RETURNING id, email, first_name, last_name, default_currency, near_threshold, created_at, session_version
                     """,
                     email,
                     first_name,
                     last_name,
                     password_hash,
+                    bool(google and google.google_vouches),
                 )
             except asyncpg.UniqueViolationError as exc:
                 raise EmailAlreadyExists(email) from exc
 
+            if google is not None:
+                await insert_google_identity(conn, row["id"], google)
             await record_consent(
-                conn, user_id=row["id"], method="signup_email", document_ids=consent_document_ids,
+                conn, user_id=row["id"], method="signup_google" if google else "signup_email", document_ids=consent_document_ids,
                 ip=ip, user_agent=user_agent,
             )
             await seed_default_categories(conn, user_id=row["id"])

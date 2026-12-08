@@ -5,7 +5,7 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 import asyncpg
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
 from fastapi.responses import RedirectResponse
 
 from app.core.config import Settings, get_settings
@@ -20,6 +20,8 @@ from app.repositories.google_auth import (
     mark_linked_login,
     match_account_email,
 )
+from app.services.email import send_google_connection_email
+from app.services.email.sender import deliver_account_email
 from app.services.google_oauth import (
     OAUTH_COOKIE,
     OAUTH_TTL,
@@ -43,6 +45,7 @@ router = APIRouter(prefix="/auth/google", tags=["auth"])
 logger = logging.getLogger(__name__)
 
 
+
 def _redirect(url: str) -> RedirectResponse:
     return RedirectResponse(url=url, status_code=303, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
@@ -62,7 +65,6 @@ async def _audit(
     except Exception as exc:
         logger.warning("Could not record Google auth event (%s): %s", event, type(exc).__name__)
 
-
 async def _link_session(request: Request, pool: asyncpg.Pool | None) -> tuple[UUID, str, int]:
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
@@ -72,7 +74,7 @@ async def _link_session(request: Request, pool: asyncpg.Pool | None) -> tuple[UU
         claims = decode_session(token)
     except Exception as exc:
         raise OAuthFailure("link_session_invalid") from exc
-    if auth.impersonated_by is not None or claims.get("method") == "google":
+    if auth.impersonated_by is not None:
         raise OAuthFailure("link_session_invalid")
     return auth.user_id, fingerprint(token), claims["sv"]
 
@@ -150,9 +152,10 @@ async def _sign_in(
 
 
 @router.get("/callback")
-async def callback(request: Request, pool: asyncpg.Pool | None = Depends(get_pool)) -> RedirectResponse:
+async def callback(request: Request, background_tasks: BackgroundTasks, pool: asyncpg.Pool | None = Depends(get_pool)) -> RedirectResponse:
     settings = get_settings()
     browser_bound = False
+    linking = False
     try:
         validate_config(settings)
         state = request.query_params.get("state", "")
@@ -163,6 +166,7 @@ async def callback(request: Request, pool: asyncpg.Pool | None = Depends(get_poo
         if raw is None:
             raise OAuthFailure("expired_or_used_state")
         authorization = Authorization.model_validate_json(raw)
+        linking = authorization.intent == "link"
         code = request.query_params.get("code")
         if request.query_params.get("error") or not code or len(code) > 2048:
             raise OAuthFailure("authorization_declined")
@@ -174,19 +178,21 @@ async def callback(request: Request, pool: asyncpg.Pool | None = Depends(get_poo
             if authorization.link_user_id != str(user_id) or authorization.link_session != session:
                 raise OAuthFailure("link_session_changed")
             profile = await exchange_code(settings, code, authorization)
-            await connect_identity(pool, user_id, version, profile)
-            await _audit(pool, request, "identity_linked", user_id=user_id)
-            response = _frontend(settings, authorization.next_path)
+            email = await connect_identity(pool, user_id, version, profile)
+            if email:
+                await _audit(pool, request, "identity_linked", user_id=user_id)
+                background_tasks.add_task(deliver_account_email, send_google_connection_email, settings, email, "connected")
+            response = _frontend(settings, authorization.next_path + ("?google=connected" if authorization.next_path == "/settings" else ""))
         else:
             profile = await exchange_code(settings, code, authorization)
             response = await _sign_in(pool, request, settings, authorization, profile)
     except OAuthFailure as exc:
         await _audit(pool, request, "login_failed", reason=exc.reason)
-        response = _frontend(settings, "/login?error=google")
+        response = _frontend(settings, "/settings?google=error" if linking else "/login?error=google")
     except Exception as exc:
         logger.warning("Could not complete Google authorization: %s", type(exc).__name__)
         await _audit(pool, request, "login_failed", reason="callback_failed")
-        response = _frontend(settings, "/login?error=google")
+        response = _frontend(settings, "/settings?google=error" if linking else "/login?error=google")
 
     if browser_bound:
         set_session_cookie(response, OAUTH_COOKIE, "", 0)

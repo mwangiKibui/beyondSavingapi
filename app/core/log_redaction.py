@@ -18,7 +18,9 @@ class SearchQueryRedactor(logging.Filter):
         # uvicorn passes (client, method, full_path, http_version, status).
         if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
             path, sep, _query = args[2].partition("?")
-            if sep and path in REDACTED_PATHS:
+            if path.startswith("/auth/google/pending/"):
+                record.args = args[:2] + ("/auth/google/pending/[redacted]",) + args[3:]
+            elif sep and path in REDACTED_PATHS:
                 record.args = args[:2] + ((f"{path}?q=[redacted]" if path == "/search" else f"{path}?[redacted]"),) + args[3:]
         return True
 
