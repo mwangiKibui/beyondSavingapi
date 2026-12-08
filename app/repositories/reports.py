@@ -248,21 +248,24 @@ async def get_report(pool: asyncpg.Pool, filters: ReportFilters) -> dict:
     return build_report(rows, currency=filters.currency)
 
 
+async def complete_category_breakdown(
+    pool: asyncpg.Pool, *, user_id: UUID, category_type: str, breakdown: list[dict],
+) -> list[dict]:
+    categories = await pool.fetch("""
+        SELECT id AS category_id, name AS category_name, type AS category_type, entry_type
+        FROM categories
+        WHERE user_id = $1 AND type = $2
+        ORDER BY name, id
+    """, user_id, category_type)
+    totals = {item["category_id"]: item["total"] for item in breakdown}
+    return [{**category, "total": totals.get(category["category_id"], ZERO)} for category in categories]
+
+
 async def get_category_summary(pool: asyncpg.Pool, filters: ReportFilters, *, category_type: str) -> list[dict]:
-    """Category Summary export's own data (ab-152, GET
-    /reports/categories/export.csv|.pdf) - reuses build_report's own
-    by-category aggregation (the exact same `by_category` figures GET
-    /reports already serves) and just filters it down to one
-    category_type ("expense" or "income"), rather than re-deriving the
-    category breakdown from scratch. filters.account_id/direction are
-    expected to be None here (the export only takes category_type/
-    from/to) - threading the same ReportFilters dataclass through keeps
-    this on the exact same fetch-then-aggregate pipeline as every other
-    /reports endpoint.
-    """
-    rows = await fetch_report_rows(pool, filters)
-    report = build_report(rows, currency=filters.currency)
-    return [item for item in report["by_category"] if item["category_type"] == category_type]
+    report = await get_report(pool, filters)
+    return await complete_category_breakdown(
+        pool, user_id=filters.user_id, category_type=category_type, breakdown=report["by_category"],
+    )
 
 
 def build_csv_rows(rows: list[dict]) -> list[dict]:

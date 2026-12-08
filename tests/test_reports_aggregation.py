@@ -456,19 +456,16 @@ def test_filter_budget_plans_by_window_only_bounds_the_side_that_is_given():
 
 
 class _FakeCategorySummaryPool:
-    """Minimal asyncpg.Pool stand-in for get_category_summary's own call
-    to fetch_report_rows - returns a fixed set of fetch_report_rows()-
-    shaped rows regardless of the query/args, since build_report's own
-    aggregation correctness is already covered above; this only proves
-    get_category_summary reuses that aggregation (rather than
-    re-deriving a category breakdown from scratch) and filters it down
-    to one category_type.
-    """
-
     def __init__(self, rows):
         self._rows = rows
 
     async def fetch(self, query, *args):
+        if "FROM categories" in query:
+            assert args[1] == "expense"
+            return [
+                {"category_id": GROCERIES_ID, "category_name": "Groceries", "category_type": "expense", "entry_type": "general"},
+                {"category_id": uuid4(), "category_name": "Transport", "category_type": "expense", "entry_type": "general"},
+            ]
         return self._rows
 
 
@@ -500,10 +497,12 @@ async def test_get_category_summary_reuses_by_category_aggregation_filtered_to_e
 
     result = await get_category_summary(pool, filters, category_type="expense")
 
-    assert len(result) == 1
+    assert len(result) == 2
     assert result[0]["category_name"] == "Groceries"
     assert result[0]["category_type"] == "expense"
     assert result[0]["total"] == Decimal("500.00")
+    assert result[1]["category_name"] == "Transport"
+    assert result[1]["total"] == Decimal("0.00")
 
 
 def _statement_row(**overrides):

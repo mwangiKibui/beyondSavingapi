@@ -17,6 +17,7 @@ from app.repositories.accounts import get_account
 from app.repositories.reports import (
     ReportFilters,
     build_report,
+    complete_category_breakdown,
     fetch_report_rows,
     get_account_summary,
     get_budget_plans_report,
@@ -228,6 +229,7 @@ async def get_report_endpoint(
     to_date: date | None = Query(default=None, alias="to"),
     direction: Direction | None = None,
     currency: str | None = Query(default=None),
+    category_type: CategoryType | None = None,
 ) -> dict:
     _require_pool(pool)
 
@@ -242,6 +244,10 @@ async def get_report_endpoint(
             currency=currency,
         )
         report = await get_report(pool, filters)
+        if category_type is not None:
+            report["by_category"] = await complete_category_breakdown(
+                pool, user_id=user_id, category_type=category_type, breakdown=report["by_category"],
+            )
     except HTTPException:
         raise
     except Exception:
