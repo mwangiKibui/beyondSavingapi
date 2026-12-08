@@ -1,6 +1,7 @@
 """ab-197/198/199: admin create / update / retire institutions (ab-184's
 table). Repositories mocked; the SQL is checked in the live run."""
 
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock
@@ -14,7 +15,7 @@ from app.core.db import get_pool
 from app.core.security import get_current_user_id
 from app.main import app
 from app.parsers import STATEMENT_PROVIDERS
-from app.repositories.institutions import list_institutions, normalize_name
+from app.repositories.institutions import list_institutions, list_unlisted_institution_names, normalize_name
 
 API = "app.api.admin_institutions"
 NOW = datetime(2026, 11, 20, tzinfo=timezone.utc)
@@ -327,3 +328,103 @@ def test_statement_providers():
 ])
 def test_normalize_name_matches_the_db_index(raw, expected):
     assert normalize_name(raw) == expected
+
+
+UNLISTED_URL = "/admin/institutions/unlisted"
+
+
+def test_unlisted_institution_names_require_login(client, pool):
+    assert client.get(UNLISTED_URL).status_code == 401
+
+
+def test_unlisted_institution_names_require_admin(client, pool, monkeypatch):
+    user_id = uuid4()
+    monkeypatch.setitem(app.dependency_overrides, get_current_user_id, lambda: user_id)
+    monkeypatch.setattr("app.core.security.get_user_by_id", AsyncMock(return_value={"role": "user"}))
+    assert client.get(UNLISTED_URL).status_code == 403
+
+
+def test_unlisted_names_are_paginated_and_return_only_names_and_counts(client, admin, monkeypatch):
+    query = AsyncMock(return_value=([{"name": "Example Credit", "count": 2}], 6))
+    monkeypatch.setattr(f"{API}.list_unlisted_institution_names", query)
+    response = client.get(UNLISTED_URL, params={"page": 2, "page_size": 5})
+    assert response.status_code == 200
+    assert response.json() == {"items": [{"name": "Example Credit", "count": 2}], "total": 6, "page": 2, "page_size": 5}
+    assert query.await_args.kwargs == {"page": 2, "page_size": 5}
+    assert client.get(UNLISTED_URL, params={"page_size": 1000}).status_code == 422
+    assert query.await_count == 1
+
+
+async def test_unlisted_name_counts_use_both_sources_and_directory_normalization():
+    dsn = os.environ.get("LOANS_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("Set LOANS_TEST_DATABASE_URL to a disposable migrated PostgreSQL database")
+    conn = await asyncpg.connect(dsn)
+    transaction = conn.transaction()
+    await transaction.start()
+    suffix = uuid4().hex[:8]
+    try:
+        owners, accounts = [], []
+        for n in range(2):
+            owner = await conn.fetchval(
+                """INSERT INTO users(email, first_name, last_name, password_hash)
+                   VALUES ($1, 'Directory', 'Fixture', 'unusable') RETURNING id""",
+                f"directory-{n}-{suffix}@example.com",
+            )
+            account = await conn.fetchval(
+                """INSERT INTO accounts(user_id, account_type, nickname, account_number)
+                   VALUES ($1, 'bank', 'Fixture', $2) RETURNING id""", owner, str(uuid4()),
+            )
+            owners.append(owner)
+            accounts.append(account)
+        plan = await conn.fetchval(
+            """INSERT INTO money_plans(user_id, period, starts_at, ends_at)
+               VALUES ($1, 'custom', '2026-04-01T00:00:00Z', '2026-04-02T00:00:00Z') RETURNING id""",
+            owners[1],
+        )
+
+        known = f"Listed Lender {suffix}"
+        retired = f"Retired Lender {suffix}"
+        other = f"Other Lender {suffix}"
+        savings = f"Savings Provider {suffix}"
+        await conn.executemany(
+            "INSERT INTO institutions(name, type, retired_at) VALUES ($1, $2, $3)",
+            [(known, "bank", None), (retired, "bank", NOW), (savings, "digital_lender", None)],
+        )
+        await conn.executemany(
+            """INSERT INTO loans_all(user_id, kind, amount, lender_other, linked_account_id, deleted_at)
+               VALUES ($1, 'loan', 1000, $2, $3, $4)""",
+            [
+                (owners[0], other, accounts[0], None),
+                (owners[0], f"other  lender {suffix}", accounts[0], None),
+                (owners[0], known.replace(" ", "").upper(), accounts[0], None),
+                (owners[0], retired, accounts[0], None),
+                (owners[0], f"Deleted Lender {suffix}", accounts[0], NOW),
+                (owners[0], savings, accounts[0], None),
+            ],
+        )
+        await conn.executemany(
+            """INSERT INTO money_plan_entries(plan_id, kind, entry_type, label, amount, institution_other)
+               VALUES ($1, 'expense', $2, 'Fixture', 100, $3)""",
+            [
+                (plan, "loan_repayment", f"otherlender{suffix}"),
+                (plan, "saving", savings),
+                (plan, "saving", known),
+                (plan, "saving", " \t "),
+            ],
+        )
+
+        items, total = await list_unlisted_institution_names(conn, page=1, page_size=100)
+        assert [item for item in items if suffix in item["name"]] == [
+            {"name": other, "count": 2}, {"name": savings, "count": 1},
+        ]
+        empty, empty_total = await list_unlisted_institution_names(conn, page=1000, page_size=100)
+        assert empty == [] and empty_total == total
+
+        await conn.execute("INSERT INTO institutions(name, type) VALUES ($1, 'digital_lender')", other)
+        items, new_total = await list_unlisted_institution_names(conn, page=1, page_size=100)
+        assert not any(item["name"] == other for item in items)
+        assert new_total == total - 1
+    finally:
+        await transaction.rollback()
+        await conn.close()

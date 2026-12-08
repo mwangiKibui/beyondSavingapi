@@ -32,6 +32,7 @@ from app.repositories.institutions import (
     get_institution,
     insert_institutions,
     list_institutions,
+    list_unlisted_institution_names,
     normalize_name,
     rename_account_providers,
     set_retired,
@@ -95,6 +96,18 @@ class InstitutionOut(BaseModel):
 
 class InstitutionListResponse(BaseModel):
     items: list[InstitutionOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class UnlistedInstitutionName(BaseModel):
+    name: str
+    count: int
+
+
+class UnlistedInstitutionNamesResponse(BaseModel):
+    items: list[UnlistedInstitutionName]
     total: int
     page: int
     page_size: int
@@ -185,6 +198,23 @@ async def list_institutions_endpoint(
     except Exception:
         raise _server_error("listing institutions", admin_id) from None
     return {"items": [_out(i) for i in items], "total": total, "page": page, "page_size": page_size}
+
+
+@router.get("/institutions/unlisted", response_model=UnlistedInstitutionNamesResponse)
+async def list_unlisted_institution_names_endpoint(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10),
+    admin_id: UUID = Depends(require_admin),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    """Free-text names from Loans and Planner, with distinct-user counts."""
+    _check_page_size(page_size)
+    try:
+        async with pool.acquire() as conn:
+            items, total = await list_unlisted_institution_names(conn, page=page, page_size=page_size)
+    except Exception:
+        raise _server_error("listing unlisted institution names", admin_id) from None
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
 @router.get("/institutions/{institution_id}", response_model=InstitutionOut)

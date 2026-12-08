@@ -55,6 +55,46 @@ async def list_institutions(
     return [{k: v for k, v in dict(r).items() if k != "total"} for r in rows], total
 
 
+async def list_unlisted_institution_names(conn, *, page: int, page_size: int) -> tuple[list[dict], int]:
+    """Rank unlisted names by the number of distinct users who entered them."""
+    rows = await conn.fetch(
+        f"""
+        WITH typed_names AS (
+            SELECT lender_other AS name, user_id, false AS saving
+            FROM loans WHERE lender_other IS NOT NULL
+            UNION ALL
+            SELECT e.institution_other, p.user_id, e.entry_type = 'saving'
+            FROM money_plan_entries e JOIN money_plans p ON p.id = e.plan_id
+            WHERE e.institution_other IS NOT NULL
+        ), candidates AS (
+            SELECT btrim(regexp_replace(name, '\\s+', ' ', 'g')) AS name,
+                   {_NORMALIZED_SQL} AS normalized, user_id, saving
+            FROM typed_names
+        ), unlisted AS (
+            SELECT min(c.name) AS name, count(DISTINCT c.user_id) AS count, c.normalized
+            FROM candidates c
+            WHERE c.normalized <> '' AND NOT EXISTS (
+                SELECT 1 FROM institutions i
+                WHERE {_NORMALIZED_SQL} = c.normalized AND (NOT c.saving OR i.type <> 'digital_lender')
+            )
+            GROUP BY c.normalized
+        ), paged AS (
+            SELECT name, count, normalized
+            FROM unlisted
+            ORDER BY count DESC, normalized
+            LIMIT $1 OFFSET $2
+        )
+        SELECT p.name, p.count, t.total
+        FROM (SELECT count(*) AS total FROM unlisted) t
+        LEFT JOIN paged p ON true
+        ORDER BY p.count DESC, p.normalized
+        """,
+        page_size,
+        (page - 1) * page_size,
+    )
+    return [{"name": row["name"], "count": row["count"]} for row in rows if row["name"] is not None], rows[0]["total"]
+
+
 async def get_institution(conn, *, institution_id: UUID) -> dict | None:
     row = await conn.fetchrow(f"SELECT {_COLUMNS} FROM institutions WHERE id = $1", institution_id)
     return dict(row) if row else None
