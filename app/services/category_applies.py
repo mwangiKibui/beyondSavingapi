@@ -88,6 +88,7 @@ from app.services.payee_groups import (
     group_suggestion,
     payee_group_key,
 )
+from app.services.plan_entry_links import split_link_kind, validate_open_plan_link, validate_plan_entry_link
 from app.services.suggestion_learning import ConfirmedRow, plan_learning
 
 
@@ -133,6 +134,8 @@ class ApplyGroup:
     label: str | None = None
     loan_id: UUID | None = None
     loan_role: str | None = None
+    money_plan_entry_id: UUID | None = None
+    money_plan_id: UUID | None = None
     # Captured from a locked row before replacing its automatic handling.
     retained_loan_id: UUID | None = None
     # Internal: the suggestion use_suggestion resolved to for these rows.
@@ -500,6 +503,22 @@ async def apply_groups(
         kind = _apply_kind(g, target, category, by_id[g.transaction_ids[0]]["direction"])
         members = [by_id[t] for t in g.transaction_ids]
         allocatable = [r for r in members if float(r["amount"]) - float(r["allocated"]) > 0]
+        if g.money_plan_id is not None:
+            if g.money_plan_entry_id is not None:
+                raise AllocationRejected(422, "Choose either a plan or a plan entry.")
+            await validate_open_plan_link(
+                conn, user_id=user_id, plan_id=g.money_plan_id, transactions=allocatable,
+                category_id=category_id,
+            )
+        if g.money_plan_entry_id is not None:
+            link_kind = (
+                split_link_kind(members[0], category=category, loan_role=g.loan_role, refund=g.refund)
+                if category is not None else kind
+            )
+            await validate_plan_entry_link(
+                conn, user_id=user_id, entry_id=g.money_plan_entry_id,
+                transactions=allocatable, kind=link_kind, loan_id=g.loan_id,
+            )
         snapshot = await _snapshot(conn, user_id=user_id, rows=members, keys=keys, directory=directory,
                                    preview=preview) if g.remember else {}
         apply_id = await insert_apply(
@@ -518,6 +537,8 @@ async def apply_groups(
                 source_account_id=other["account_id"], source_description=other["description"],
                 **({"source_sub_ledger_id": g.other_sub_ledger_id} if g.other_sub_ledger_id else {}),
                 note=g.note, **({"loan_id": g.loan_id, "loan_role": g.loan_role} if g.loan_id else {}),
+                **({"money_plan_entry_id": g.money_plan_entry_id} if g.money_plan_entry_id else {}),
+                **({"money_plan_id": g.money_plan_id} if g.money_plan_id else {}),
             )
             for r, amount in zip(allocatable, amounts):
                 # Only spending can cross a budget: no alerts for the rest.
@@ -551,7 +572,8 @@ async def apply_groups(
             "transfer_reason_name": reason["name"] if reason else None,
             "is_refund": g.refund,
             "kind": kind,
-            "loan_id": g.loan_id, "loan_role": g.loan_role,
+            "loan_id": g.loan_id, "loan_role": g.loan_role, "money_plan_entry_id": g.money_plan_entry_id,
+            "money_plan_id": g.money_plan_id,
             "other_account_id": other["account_id"],
             "remember": g.remember,
             "allocated": [r["id"] for r in allocatable],

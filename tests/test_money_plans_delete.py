@@ -47,8 +47,8 @@ def test_delete_money_plan_rejects_a_non_uuid_id(client, fake_user, fake_pool):
 
 def test_delete_money_plan_deletes_a_draft(client, fake_user, fake_pool, monkeypatch):
     plan_id = uuid4()
-    mock_delete = AsyncMock(return_value="deleted")
-    monkeypatch.setattr("app.api.money_plans.delete_draft_money_plan", mock_delete)
+    mock_delete = AsyncMock(return_value=True)
+    monkeypatch.setattr("app.api.money_plans.delete_money_plan", mock_delete)
 
     response = client.delete(f"/money-plans/{plan_id}")
 
@@ -62,7 +62,7 @@ def test_delete_money_plan_returns_404_for_a_missing_or_other_users_plan(
     client, fake_user, fake_pool, monkeypatch
 ):
     monkeypatch.setattr(
-        "app.api.money_plans.delete_draft_money_plan", AsyncMock(return_value="not_found")
+        "app.api.money_plans.delete_money_plan", AsyncMock(return_value=False)
     )
 
     response = client.delete(f"/money-plans/{uuid4()}")
@@ -71,24 +71,11 @@ def test_delete_money_plan_returns_404_for_a_missing_or_other_users_plan(
     assert response.json()["detail"] == "Money plan not found"
 
 
-def test_delete_money_plan_returns_409_for_a_plan_that_is_not_a_draft(
-    client, fake_user, fake_pool, monkeypatch
-):
-    monkeypatch.setattr(
-        "app.api.money_plans.delete_draft_money_plan", AsyncMock(return_value="not_draft")
-    )
-
-    response = client.delete(f"/money-plans/{uuid4()}")
-
-    assert response.status_code == 409
-    assert response.json()["detail"] == "Only draft plans can be deleted"
-
-
 def test_delete_money_plan_returns_generic_500_and_logs_on_unexpected_error(
     client, fake_user, fake_pool, monkeypatch, caplog
 ):
     monkeypatch.setattr(
-        "app.api.money_plans.delete_draft_money_plan",
+        "app.api.money_plans.delete_money_plan",
         AsyncMock(side_effect=RuntimeError("connection reset")),
     )
 

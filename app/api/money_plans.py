@@ -16,7 +16,7 @@ from app.repositories.money_plans import (
     InvalidCopySelectionError,
     add_money_plan_entry,
     create_money_plan,
-    delete_draft_money_plan,
+    delete_money_plan,
     delete_money_plan_entry,
     duplicate_money_plan,
     get_money_plan,
@@ -254,6 +254,11 @@ class MoneyPlanListResponse(BaseModel):
     items: list[MoneyPlanListItem]
 
 
+def _check_plan_window_conflict(error: Exception) -> None:
+    if isinstance(error, asyncpg.UniqueViolationError) and error.constraint_name == "money_plans_unique_window_idx":
+        raise HTTPException(409, "You already have a plan for these dates. Choose a different date range.") from None
+
+
 def _require_pool(pool: asyncpg.Pool | None) -> None:
     if pool is None:
         logger.error("Database pool unavailable")
@@ -278,7 +283,8 @@ async def create_money_plan_endpoint(
             ends_at=payload.ends_at,
             repeat_after_end=payload.repeat_after_end,
         )
-    except Exception:
+    except Exception as error:
+        _check_plan_window_conflict(error)
         logger.error("Unexpected error creating money plan for user %s", user_id, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=GENERIC_ERROR_MESSAGE
@@ -304,7 +310,8 @@ async def duplicate_money_plan_endpoint(
         raise HTTPException(
             status_code=409, detail="Some selected entries or alerts have changed. Reopen the copy drawer and try again.",
         ) from None
-    except Exception:
+    except Exception as error:
+        _check_plan_window_conflict(error)
         logger.exception("Unexpected error duplicating money plan %s for user %s", plan_id, user_id)
         raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
     if plan is None:
@@ -343,7 +350,8 @@ async def update_money_plan_endpoint(
         plan = await update_money_plan(
             pool, user_id=user_id, plan_id=plan_id, changes=payload.model_dump(exclude_unset=True),
         )
-    except Exception:
+    except Exception as error:
+        _check_plan_window_conflict(error)
         logger.exception("Unexpected error updating money plan %s", plan_id)
         raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
     if plan == "not_found":
@@ -385,17 +393,15 @@ async def delete_money_plan_endpoint(
     _require_pool(pool)
 
     try:
-        outcome = await delete_draft_money_plan(pool, user_id=user_id, plan_id=plan_id)
+        deleted = await delete_money_plan(pool, user_id=user_id, plan_id=plan_id)
     except Exception:
         logger.error("Unexpected error deleting money plan %s", plan_id, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=GENERIC_ERROR_MESSAGE
         ) from None
 
-    if outcome == "not_found":
+    if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Money plan not found")
-    if outcome == "not_draft":
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only draft plans can be deleted")
 
 
 @router.get("/money-plans/{plan_id}", response_model=MoneyPlanDetailResponse)

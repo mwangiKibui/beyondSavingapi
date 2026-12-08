@@ -48,6 +48,9 @@ from app.services.rule_updates import RuleChoice, TransferPreference, remember_p
 from app.services.closed_periods import CLOSED_PERIOD, closed_ids
 from app.repositories import closed_periods as closed_periods_repo
 from app.repositories.category_suggestions import get_user_categories
+from app.services.plan_entry_links import (
+    PlanEntryLinkKind, has_plan_for_transaction, split_link_kind, suggest_plan_entries, validate_open_plan_link, validate_plan_entry_link,
+)
 from app.services.row_kind import is_debt_ledger
 from app.services.loan_allocations import (
     LoanLink, LoanRole, default_repayment_category, owned_loans, validate_category, validate_link,
@@ -184,6 +187,8 @@ async def list_transactions_endpoint(
 
 
 class AllocationItem(BaseModel):
+    money_plan_entry_id: UUID | None = None
+    money_plan_id: UUID | None = None
     loan_id: UUID | None = None
     loan_role: LoanRole | None = None
     excluded_from_income_and_spending: bool = False
@@ -255,7 +260,103 @@ async def get_transaction_endpoint(
     return {**transaction, "allocations": allocations}
 
 
+class PlanEntrySuggestion(BaseModel):
+    id: UUID
+    plan_id: UUID
+    plan_name: str | None
+    starts_at: datetime
+    ends_at: datetime
+    label: str | None = None
+    amount: Decimal | None = None
+    currency: str
+    entry_type: str
+    category_id: UUID | None = None
+    loan_id: UUID | None = None
+
+
+class PlanEntrySuggestionsResponse(BaseModel):
+    has_plan: bool = False
+    items: list[PlanEntrySuggestion]
+
+
+@router.get("/{transaction_id}/plan-entry-suggestions", response_model=PlanEntrySuggestionsResponse)
+async def plan_entry_suggestions_endpoint(
+    transaction_id: UUID,
+    kind: PlanEntryLinkKind | None = None,
+    category_id: UUID | None = None,
+    loan_id: UUID | None = None,
+    amount: Decimal | None = Query(default=None, gt=0),
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    if pool is None:
+        logger.error("Database pool unavailable")
+        raise HTTPException(503, GENERIC_ERROR_MESSAGE)
+    try:
+        transaction = await get_transaction(pool, transaction_id=transaction_id, user_id=user_id)
+        if transaction is None:
+            raise HTTPException(404, "Transaction not found")
+        if kind is None:
+            return {"items": [], "has_plan": await has_plan_for_transaction(pool, user_id=user_id, transaction=transaction)}
+        items = await suggest_plan_entries(
+            pool, user_id=user_id, transaction=transaction, kind=kind,
+            category_id=category_id, loan_id=loan_id, amount=amount,
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Could not suggest plan entries for transaction %s", transaction_id)
+        raise HTTPException(500, GENERIC_ERROR_MESSAGE) from None
+    return {"items": items, "has_plan": bool(items)}
+
+
+@router.get("/plan-entry-suggestions/draft", response_model=PlanEntrySuggestionsResponse)
+async def draft_plan_entry_suggestions_endpoint(
+    account_id: UUID,
+    txn_date: date,
+    direction: Direction,
+    sub_ledger_id: UUID | None = None,
+    kind: PlanEntryLinkKind | None = None,
+    category_id: UUID | None = None,
+    loan_id: UUID | None = None,
+    amount: Decimal | None = Query(default=None, gt=0),
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    if pool is None:
+        raise HTTPException(503, GENERIC_ERROR_MESSAGE)
+    try:
+        account = await get_account(pool, account_id=account_id, user_id=user_id)
+        if account is None:
+            raise HTTPException(404, "Account not found")
+        role = None
+        if sub_ledger_id is not None:
+            ledger = next((row for row in await list_sub_ledgers(pool, account_id=account_id)
+                           if row["id"] == sub_ledger_id), None)
+            if ledger is None:
+                raise HTTPException(404, "Sub-ledger not found")
+            role = ledger["role"]
+        transaction = {
+            "account_id": account_id, "account_type": account["account_type"], "currency": account["currency"],
+            "txn_date": txn_date, "direction": direction, "sub_ledger_role": role, "amount": amount or Decimal("0"),
+        }
+        if kind is None:
+            return {"items": [], "has_plan": await has_plan_for_transaction(pool, user_id=user_id, transaction=transaction)}
+        items = await suggest_plan_entries(
+            pool, user_id=user_id, transaction=transaction, kind=kind,
+            category_id=category_id, loan_id=loan_id, amount=amount,
+        )
+        return {"items": items, "has_plan": bool(items)}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Could not suggest plan entries for a draft transaction")
+        raise HTTPException(500, GENERIC_ERROR_MESSAGE) from None
+
+
 class AllocationCreateItem(LoanLink):
+    money_plan_entry_id: UUID | None = None
+    money_plan_id: UUID | None = None
     kind: Literal["borrowed", "transfer"] | None = None
     category_id: UUID | None = None
     # Transfer-shaped split (ab-134) - exactly one of category_id or
@@ -488,6 +589,25 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
                     detail=f"Split {index}: Category type doesn't match this transaction's direction",
                 )
 
+        plan_entry_ids = [item.money_plan_entry_id for item in body.allocations]
+        plan_ids = [item.money_plan_id for item in body.allocations]
+        for item in body.allocations:
+            if item.money_plan_id is not None:
+                if item.money_plan_entry_id is not None:
+                    raise AllocationRejected(422, "Choose either a plan or a plan entry.")
+                await validate_open_plan_link(
+                    pool, user_id=user_id, plan_id=item.money_plan_id, transactions=[transaction], category_id=item.category_id,
+                )
+            if item.money_plan_entry_id is not None:
+                kind = split_link_kind(
+                    transaction, category=categories_by_id.get(item.category_id), loan_role=item.loan_role,
+                    transfer_reason_id=item.transfer_reason_id, refund=item.refund,
+                )
+                await validate_plan_entry_link(
+                    pool, user_id=user_id, entry_id=item.money_plan_entry_id,
+                    transactions=[transaction], kind=kind, loan_id=item.loan_id,
+                )
+
         # ab-59: the sum of what's already allocated plus this request's
         # new splits can't exceed the transaction's own amount. Applies
         # identically to a transfer-shaped split's amount - it's the same
@@ -518,6 +638,8 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
             amounts=[item.amount for item in body.allocations],
             currency=transaction["currency"],
             notes=[item.note for item in body.allocations],
+            **({"money_plan_entry_ids": plan_entry_ids} if any(plan_entry_ids) else {}),
+            **({"money_plan_ids": plan_ids} if any(plan_ids) else {}),
             **({"loan_ids": [i.loan_id for i in body.allocations],
                 "loan_roles": [i.loan_role for i in body.allocations]} if any(i.loan_role for i in body.allocations) else {}),
         )
@@ -642,6 +764,8 @@ async def edit_allocation_endpoint(
 
 
 class UpdateAllocationRequest(LoanLink):
+    money_plan_entry_id: UUID | None = None
+    money_plan_id: UUID | None = None
     # Partial update - only the fields actually sent change (checked via
     # model_fields_set, so an explicit null category_id/note is a real
     # "clear it", distinct from leaving the field out).
@@ -755,6 +879,44 @@ async def _update_allocation(transaction_id, allocation_id, body, *, user_id, po
                 detail=f"Amount can't exceed the remaining {remaining:.2f} {transaction['currency']}",
             )
 
+        change_plan_entry = "money_plan_entry_id" in sent
+        money_plan_entry_id = body.money_plan_entry_id if change_plan_entry else current.get("money_plan_entry_id")
+        change_plan = "money_plan_id" in sent
+        money_plan_id = body.money_plan_id if change_plan else current.get("money_plan_id")
+        if body.money_plan_id and body.money_plan_entry_id:
+            raise AllocationRejected(422, "Choose either a plan or a plan entry.")
+        if body.money_plan_id:
+            change_plan_entry, money_plan_entry_id = True, None
+        if body.money_plan_entry_id:
+            change_plan, money_plan_id = True, None
+        if money_plan_id is not None and (change_plan or category_changed):
+            try:
+                await validate_open_plan_link(
+                    pool, user_id=user_id, plan_id=money_plan_id, transactions=[transaction], category_id=category_id,
+                )
+            except AllocationRejected:
+                if change_plan:
+                    raise
+                change_plan, money_plan_id = True, None
+        if money_plan_entry_id is not None and (change_plan_entry or category_changed or change_loan):
+            category = None
+            if category_id is not None:
+                result = await get_categories_by_ids(pool, category_ids=[category_id], user_id=user_id)
+                category = result[0] if result else None
+            kind = split_link_kind(
+                transaction, category=category, loan_role=role,
+                transfer_reason_id=current["transfer_reason_id"], refund=is_refund,
+            )
+            try:
+                await validate_plan_entry_link(
+                    pool, user_id=user_id, entry_id=money_plan_entry_id, transactions=[transaction], kind=kind, loan_id=loan_id,
+                )
+            except AllocationRejected:
+                if change_plan_entry:
+                    raise
+                # A changed allocation should not keep an incompatible former link.
+                change_plan_entry, money_plan_entry_id = True, None
+
         await _refuse_if_closed(pool, [transaction_id])
 
         await update_allocation(
@@ -764,6 +926,8 @@ async def _update_allocation(transaction_id, allocation_id, body, *, user_id, po
             category_id=category_id,
             amount=amount,
             note=note,
+            **({"change_plan_entry": True, "money_plan_entry_id": money_plan_entry_id} if change_plan_entry else {}),
+            **({"change_plan": True, "money_plan_id": money_plan_id} if change_plan else {}),
             **({"change_loan": True, "loan_id": loan_id, "loan_role": role} if change_loan else {}),
         )
 
@@ -1183,10 +1347,12 @@ class UndoHandlingResponse(BaseModel):
 
 
 class HandledCategoryRequest(LoanLink):
+    money_plan_entry_id: UUID | None = None
     category_id: UUID
 
 
 class HandledCategoryResponse(BaseModel):
+    money_plan_entry_id: UUID | None = None
     transaction_id: UUID
     category_id: UUID
     category_name: str
@@ -1244,6 +1410,8 @@ async def change_handled_category_endpoint(
             conn, transaction_id=transaction_id, user_id=user_id, category_id=body.category_id,
             **({"loan_id": body.loan_id, "loan_role": body.loan_role, "change_loan": True}
                if {"loan_id","loan_role"} & body.model_fields_set else {}),
+            **({"money_plan_entry_id": body.money_plan_entry_id, "change_plan_entry": True}
+               if "money_plan_entry_id" in body.model_fields_set else {}),
         ),
         transaction_id=transaction_id,
         user_id=user_id,

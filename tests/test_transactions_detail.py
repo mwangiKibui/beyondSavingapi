@@ -31,7 +31,7 @@ TRANSACTION_ROW = {
 # split - transfer-shaped fields (ab-134) are all None for one of those,
 # and get_allocations' real query now always returns these keys.
 NO_TRANSFER_FIELDS = {
-    "loan_id": None, "loan_role": None, "excluded_from_income_and_spending": False,
+    "loan_id": None, "loan_role": None, "money_plan_entry_id": None, "money_plan_id": None, "excluded_from_income_and_spending": False,
     "is_refund": False,
     "transfer_reason_id": None,
     "transfer_reason_name": None,
@@ -218,7 +218,7 @@ def test_get_transaction_with_a_transfer_shaped_allocation(client, fake_user, fa
         "id": str(uuid4()),
         "category_id": None,
         "category_name": None,
-        "loan_id": None, "loan_role": None, "excluded_from_income_and_spending": False,
+        "loan_id": None, "loan_role": None, "money_plan_entry_id": None, "money_plan_id": None, "excluded_from_income_and_spending": False,
         "is_refund": False,
         "transfer_reason_id": str(uuid4()),
         "transfer_reason_name": "Loan Repayment",

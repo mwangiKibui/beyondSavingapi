@@ -99,7 +99,7 @@ async def test_edits_are_scoped_atomic_and_recompute_totals():
             )
             plans = await pool.fetch(
                 """INSERT INTO money_plans(user_id,period,starts_at,ends_at)
-                   SELECT $1,'custom',now(),now()+interval '5 days' FROM generate_series(1,2) RETURNING id""", owner,
+                   SELECT $1,'custom',now(),now()+days*interval '1 day' FROM generate_series(5,6) AS days RETURNING id""", owner,
             )
             plan, other_plan = (row["id"] for row in plans)
             category = await pool.fetchval(

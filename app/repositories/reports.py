@@ -5,7 +5,7 @@ from uuid import UUID
 
 import asyncpg
 
-from app.repositories.budget_plans import plan_totals
+from app.services.money_plan_status import plan_end_day, plan_start_day
 from app.services.row_kind import (
     BUCKET,
     CASH_SUB_LEDGER_SQL,
@@ -92,7 +92,7 @@ async def fetch_report_rows(pool: asyncpg.Pool | asyncpg.Connection, filters: Re
             sl.role AS sub_ledger_role,
             acc.account_type,
             acc.nickname AS account_nickname,
-            a.id AS allocation_id, a.loan_role, a.loan_id, a.source_account_id,
+            a.id AS allocation_id, a.loan_role, a.loan_id, a.source_account_id, a.money_plan_entry_id, a.money_plan_id,
             a.category_id,
             c.name AS category_name,
             c.type AS category_type,
@@ -481,33 +481,41 @@ def filter_budget_plans_by_window(
 async def get_budget_plans_report(
     pool: asyncpg.Pool, *, user_id: UUID, from_date: date | None, to_date: date | None
 ) -> list[dict]:
-    """Budget Plans export's own data (ab-152) - fetches every plan,
-    keeps only the ones whose window overlaps from/to (see
-    filter_budget_plans_by_window), then computes each kept plan's
-    money_in/money_out the same way list_budget_plans' total_income/
-    total_expenditure already are (app/repositories/budget_plans.py):
-    summed from real (non-transfer) allocations in the PLAN'S OWN
-    currency and window (plan["starts_at"]/plan["ends_at"]), not the
-    query's from/to range - a plan's totals are always its own full
-    window's activity, the same way the Budget Plans listing's totals
-    are, regardless of which from/to the caller used to select which
-    plans to include in this export.
-    """
-    plans = await fetch_budget_plan_rows(pool, user_id=user_id)
-    plans = filter_budget_plans_by_window(plans, from_date=from_date, to_date=to_date)
-
-    result = []
-    for plan in plans:
-        total_income, total_expenditure, total_saving = await plan_totals(
-            pool,
-            user_id=user_id,
-            currency=plan["currency"],
-            starts_at=plan["starts_at"],
-            ends_at=plan["ends_at"],
+    rows = await pool.fetch(f"""
+        WITH plans AS (
+            SELECT id, user_id, currency, {plan_start_day()} AS first_day, {plan_end_day()} AS last_day
+            FROM money_plans
+            WHERE user_id = $1 AND status <> 'archived'
+              AND ($2::date IS NULL OR {plan_end_day()} >= $2)
+              AND ($3::date IS NULL OR {plan_start_day()} <= $3)
+        ), planned AS (
+            SELECT e.plan_id,
+                   SUM(e.amount) FILTER (WHERE e.kind = 'income') AS money_in,
+                   SUM(e.amount) FILTER (WHERE e.kind = 'expense') AS money_out
+            FROM plans p JOIN money_plan_entries e ON e.plan_id = p.id
+            GROUP BY e.plan_id
+        ), actual AS (
+            SELECT e.plan_id,
+                   SUM(a.original_amount) FILTER (WHERE t.direction = 'in') AS money_in,
+                   SUM(a.original_amount) FILTER (WHERE t.direction = 'out') AS money_out
+            FROM plans p JOIN money_plan_entries e ON e.plan_id = p.id
+            JOIN allocations a ON a.money_plan_entry_id = e.id
+            JOIN transactions t ON t.id = a.transaction_id AND t.currency = p.currency
+            JOIN accounts acc ON acc.id = t.account_id AND acc.user_id = p.user_id
+            WHERE t.txn_date BETWEEN p.first_day AND p.last_day
+            GROUP BY e.plan_id
         )
-        result.append({**plan, "money_in": total_income, "money_out": total_expenditure, "saving": total_saving})
-
-    return result
+        SELECT p.id, p.first_day, p.last_day, p.currency,
+               COALESCE(planned.money_in, 0.00) AS planned_money_in,
+               COALESCE(planned.money_out, 0.00) AS planned_money_out,
+               COALESCE(actual.money_in, 0.00) AS actual_money_in,
+               COALESCE(actual.money_out, 0.00) AS actual_money_out
+        FROM plans p
+        LEFT JOIN planned ON planned.plan_id = p.id
+        LEFT JOIN actual ON actual.plan_id = p.id
+        ORDER BY p.first_day DESC, p.last_day DESC, p.id
+    """, user_id, from_date, to_date)
+    return [dict(row) for row in rows]
 
 
 def _place(account_name: str | None, sub_ledger_name: str | None) -> str:

@@ -195,3 +195,22 @@ async def get_loan_balances(conn: asyncpg.Connection, *, user_id: UUID, loan_ids
         user_id, list(loan_ids),
     )
     return {row["id"]: row["balance"] for row in rows}
+
+
+async def get_overdraft_charges_by_loan(
+    conn: asyncpg.Connection, *, user_id: UUID, loan_ids: set[UUID], from_date: date, to_date: date,
+) -> dict[UUID, Decimal]:
+    if not loan_ids:
+        return {}
+    rows = await conn.fetch(
+        f"""
+        SELECT l.id, COALESCE(SUM(m.amount), 0.00) AS charges
+        FROM loans_all l
+        LEFT JOIN LATERAL ({LOAN_MOVEMENTS}) m
+          ON m.kind = 'charge' AND m.txn_date BETWEEN $3 AND $4
+        WHERE l.user_id = $1 AND l.id = ANY($2::uuid[]) AND l.kind = 'overdraft'
+        GROUP BY l.id
+        """,
+        user_id, list(loan_ids), from_date, to_date,
+    )
+    return {row["id"]: row["charges"] for row in rows}

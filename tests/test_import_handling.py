@@ -207,7 +207,9 @@ async def test_change_a_charges_category(repo):
 
     result = await change_handled_category(object(), transaction_id=row["id"], user_id=USER, category_id=fees["id"])
 
-    assert result == {"transaction_id": row["id"], "category_id": fees["id"], "category_name": "Fees"}
+    assert result == {
+        "transaction_id": row["id"], "category_id": fees["id"], "category_name": "Fees", "money_plan_entry_id": None,
+    }
     allocation = repo["insert_handled_allocations"].call_args.kwargs["allocations"][0]
     assert (allocation["category_id"], allocation["amount"]) == (fees["id"], 11.0)
 

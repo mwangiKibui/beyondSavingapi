@@ -58,13 +58,16 @@ async def _repeat_plan(pool: asyncpg.Pool, plan_id: UUID, cutoff: datetime) -> N
             SELECT user_id, name, period, $2, $3, currency, TRUE, id,
                    alert_category_ids, alert_templates, alert_threshold, alert_level_templates
             FROM money_plans WHERE id = $1
+            ON CONFLICT DO NOTHING
             RETURNING id
         """, plan_id, starts_at, ends_at)
-        await _copy_plan_entries(
-            conn, user_id=source["user_id"], source_plan_id=plan_id, target_plan_id=target,
-            source_starts_at=source["starts_at"], starts_at=starts_at, ends_at=ends_at,
-            time_zone=NAIROBI.key, calendar_months=source["period"] in {"monthly", "annual"},
-        )
+        # An existing plan for the same window already covers this occurrence.
+        if target is not None:
+            await _copy_plan_entries(
+                conn, user_id=source["user_id"], source_plan_id=plan_id, target_plan_id=target,
+                source_starts_at=source["starts_at"], starts_at=starts_at, ends_at=ends_at,
+                time_zone=NAIROBI.key, calendar_months=source["period"] in {"monthly", "annual"},
+            )
         await conn.execute("UPDATE money_plans SET repeat_generated_at = now() WHERE id = $1", plan_id)
 
 

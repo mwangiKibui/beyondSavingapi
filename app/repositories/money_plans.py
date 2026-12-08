@@ -8,9 +8,9 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 
-from app.repositories.loans import get_loan_balances, get_loan_summary
+from app.repositories.loans import get_loan_balances, get_loan_summary, get_overdraft_charges_by_loan
 from app.repositories.reports import ReportFilters, _group_by_transaction, fetch_report_rows
-from app.services.money_plan_actuals import plan_actuals
+from app.services.money_plan_actuals import plan_actuals, plan_entry_bucket
 from app.services.money_plan_status import plan_end_day, plan_start_day, plan_status, plan_status_since
 from app.services.money_plan_summary import summarise_money_plan
 
@@ -51,7 +51,6 @@ async def create_money_plan(
     ends_at: datetime,
     repeat_after_end: bool = False,
 ) -> dict:
-    # Overlapping windows let a user compare several plans for the same period.
     row = await pool.fetchrow(
         f"""
         INSERT INTO money_plans (user_id, name, period, starts_at, ends_at, repeat_after_end)
@@ -321,15 +320,12 @@ async def start_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) 
     return await _failed_draft_action(pool, user_id=user_id, plan_id=plan_id)
 
 
-async def delete_draft_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) -> str:
-    """Only a draft and its entries can be deleted."""
-    result = await pool.execute(
-        f"DELETE FROM money_plans WHERE id = $1 AND user_id = $2 AND {plan_status()} = 'draft'",
+async def delete_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) -> bool:
+    deleted_id = await pool.fetchval(
+        "DELETE FROM money_plans WHERE id = $1 AND user_id = $2 RETURNING id",
         plan_id, user_id,
     )
-    if result != "DELETE 0":
-        return "deleted"
-    return await _failed_draft_action(pool, user_id=user_id, plan_id=plan_id)
+    return deleted_id is not None
 
 
 async def _failed_draft_action(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) -> str:
@@ -339,7 +335,9 @@ async def _failed_draft_action(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UU
     return "not_draft" if exists else "not_found"
 
 
-async def get_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) -> dict | None:
+async def get_money_plan(
+    pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID, for_report: bool = False,
+) -> dict | None:
     # Read the plan and its ordered lines from the same snapshot, even when
     # another request edits the plan between the two queries.
     async with pool.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
@@ -353,7 +351,7 @@ async def get_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) ->
             return None
         rows = await conn.fetch(
             """
-            SELECT e.*, i.name AS institution_name, a.nickname AS account_name,
+            SELECT e.*, i.name AS institution_name, a.nickname AS account_name, a.provider AS account_provider,
                    COALESCE(lender.name, loan.lender_other) AS loan_lender_name, loan.kind AS loan_kind
             FROM money_plan_entries e
             LEFT JOIN institutions i ON i.id = e.institution_id
@@ -365,28 +363,34 @@ async def get_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) ->
             """,
             plan_id, user_id,
         )
-        closed_details = {}
-        if plan["status"] == "closed":
+        actual_details = {}
+        if for_report or plan["status"] == "closed":
             report_rows = await fetch_report_rows(conn, ReportFilters(
                 user_id=user_id, currency=plan["currency"], from_date=plan["first_day"], to_date=plan["last_day"],
             ))
-            actual, entry_actuals = plan_actuals(_group_by_transaction(report_rows), rows)
+            actual, entry_actuals = plan_actuals(_group_by_transaction(report_rows), rows, plan_id=plan_id)
+            actual_details = {"actual": actual, "entry_actuals": entry_actuals}
+        if plan["status"] == "closed" and not for_report:
             unallocated = await conn.fetchrow("""
                 SELECT COUNT(*) AS count, COALESCE(SUM(t.amount), 0.00) AS amount
                 FROM transactions t JOIN accounts a ON a.id = t.account_id
                 WHERE a.user_id = $1 AND t.currency = $2 AND t.txn_date BETWEEN $3 AND $4
                   AND t.amount > 0 AND NOT EXISTS (SELECT 1 FROM allocations al WHERE al.transaction_id = t.id)
             """, user_id, plan["currency"], plan["first_day"], plan["last_day"])
-            closed_details = {"actual": actual, "entry_actuals": entry_actuals, "unallocated": dict(unallocated)}
+            actual_details["unallocated"] = dict(unallocated)
+        if for_report:
+            loan_ids = {row["loan_id"] for row in rows if row["loan_id"] is not None}
+            actual_details["loan_balances"] = await get_loan_balances(conn, user_id=user_id, loan_ids=loan_ids)
+            actual_details["overdraft_charges"] = await get_overdraft_charges_by_loan(
+                conn, user_id=user_id, loan_ids=loan_ids, from_date=plan["first_day"], to_date=plan["last_day"],
+            )
 
     totals = dict.fromkeys(("income", "spending", "savings", "loan_repayments"), Decimal("0.00"))
-    expense_totals = {"general": "spending", "saving": "savings", "loan_repayment": "loan_repayments"}
     for row in rows:
-        bucket = "income" if row["kind"] == "income" else expense_totals[row["entry_type"]]
-        totals[bucket] += row["amount"]
+        totals[plan_entry_bucket(row)] += row["amount"]
     return {
         **plan,
-        **closed_details,
+        **actual_details,
         "alert_level_templates": _plan_alert_messages(plan),
         "entries": [dict(row) for row in rows],
         "entry_count": len(rows),

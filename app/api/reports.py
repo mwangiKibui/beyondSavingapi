@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
+from xml.sax.saxutils import escape
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -14,6 +15,7 @@ from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.security import get_current_user_id
 from app.repositories.accounts import get_account
+from app.repositories.money_plans import get_money_plan
 from app.repositories.reports import (
     ReportFilters,
     build_report,
@@ -29,6 +31,7 @@ from app.repositories.reports import (
     get_transfers,
     resolve_report_currency,
 )
+from app.services.plan_actual_report import REPORT_COLUMNS, build_plan_actual_report, plan_actual_export_rows
 from app.services.report_pdf import build_report_pdf, build_simple_table_pdf
 
 logger = logging.getLogger(__name__)
@@ -209,15 +212,6 @@ def _pdf_response(pdf_bytes: bytes, *, filename: str) -> Response:
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
-
-
-def _format_budget_plan_window(starts_at, ends_at) -> str:
-    """Formats a budget_plans row's TIMESTAMPTZ starts_at/ends_at
-    (docs/schema.sql) down to a single "start - end" calendar-date
-    string for the Budget Plans export's one combined window column -
-    the export is a calendar-date-level report, same as every other
-    /reports export, so the stored time-of-day isn't shown."""
-    return f"{starts_at.date().isoformat()} - {ends_at.date().isoformat()}"
 
 
 @router.get("", response_model=ReportResponse)
@@ -491,7 +485,48 @@ async def export_account_summary_pdf_endpoint(
     return _pdf_response(pdf_bytes, filename="account-summary.pdf")
 
 
-# --- Budget Plans export (ab-152) ----------------------------------------
+# --- Budget Plans Summary -----------------------------------------------
+
+_BUDGET_PLAN_COLUMNS = ["Window", "Planned Money In", "Planned Money Out", "Actual Money In", "Actual Money Out"]
+
+
+class BudgetPlanSummaryRow(BaseModel):
+    id: UUID
+    first_day: date
+    last_day: date
+    currency: str
+    planned_money_in: Decimal
+    planned_money_out: Decimal
+    actual_money_in: Decimal
+    actual_money_out: Decimal
+
+
+@router.get("/budget-plans", response_model=list[BudgetPlanSummaryRow])
+async def get_budget_plans_summary_endpoint(
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+    from_date: date | None = Query(default=None, alias="from"),
+    to_date: date | None = Query(default=None, alias="to"),
+) -> list[dict]:
+    _require_pool(pool)
+    try:
+        return await get_budget_plans_report(pool, user_id=user_id, from_date=from_date, to_date=to_date)
+    except Exception:
+        logger.exception("Unexpected error reading budget plans summary for user %s", user_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+
+
+def _budget_plans_export_rows(plans: list[dict]) -> list[list[str]]:
+    return [
+        [
+            f"{plan['first_day']} - {plan['last_day']}",
+            str(plan["planned_money_in"]),
+            str(plan["planned_money_out"]),
+            str(plan["actual_money_in"]),
+            str(plan["actual_money_out"]),
+        ]
+        for plan in plans
+    ]
 
 
 @router.get("/budget-plans/export.csv")
@@ -514,22 +549,7 @@ async def export_budget_plans_csv_endpoint(
             detail=GENERIC_ERROR_MESSAGE,
         ) from None
 
-    rows = [
-        [
-            plan["name"] or "—",
-            _format_budget_plan_window(plan["starts_at"], plan["ends_at"]),
-            plan["total_cap"] if plan["total_cap"] is not None else "—",
-            plan["money_in"],
-            plan["money_out"],
-            plan.get("saving", 0),
-        ]
-        for plan in plans
-    ]
-    return _csv_response(
-        ["Plan Name", "Window (start - end)", "Total Cap", "Money In", "Money Out", "Saved"],
-        rows,
-        filename="budget-plans.csv",
-    )
+    return _csv_response(_BUDGET_PLAN_COLUMNS, _budget_plans_export_rows(plans), filename="budget-plans.csv")
 
 
 @router.get("/budget-plans/export.pdf")
@@ -552,23 +572,9 @@ async def export_budget_plans_pdf_endpoint(
             detail=GENERIC_ERROR_MESSAGE,
         ) from None
 
-    rows = [
-        [
-            plan["name"] or "—",
-            _format_budget_plan_window(plan["starts_at"], plan["ends_at"]),
-            str(plan["total_cap"]) if plan["total_cap"] is not None else "—",
-            str(plan["money_in"]),
-            str(plan["money_out"]),
-            str(plan.get("saving", 0)),
-        ]
-        for plan in plans
-    ]
     pdf_bytes = build_simple_table_pdf(
-        "Budget Plans",
-        ["Plan Name", "Window (start - end)", "Total Cap", "Money In", "Money Out", "Saved"],
-        rows,
-        from_date=from_date,
-        to_date=to_date,
+        "Budget Plans Summary", _BUDGET_PLAN_COLUMNS, _budget_plans_export_rows(plans),
+        from_date=from_date, to_date=to_date,
     )
     return _pdf_response(pdf_bytes, filename="budget-plans.pdf")
 
@@ -923,3 +929,89 @@ async def export_transaction_statement_pdf_endpoint(
         to_date=to_date,
     )
     return _pdf_response(pdf_bytes, filename="transaction-statement.pdf")
+
+
+class PlanActualComparison(BaseModel):
+    planned: Decimal
+    actual: Decimal | None
+    difference: Decimal | None
+
+
+class PlanActualEntry(PlanActualComparison):
+    id: UUID
+    label: str
+    kind: Literal["income", "expense"]
+    entry_type: Literal["general", "saving", "loan_repayment"]
+
+
+class PlanActualInstitution(PlanActualComparison):
+    institution: str
+
+
+class PlanActualLoan(BaseModel):
+    loan_id: UUID
+    lender: str
+    kind: Literal["loan", "overdraft"] | None
+    planned_repayment: Decimal
+    actual_repayment: Decimal | None
+    balance: Decimal | None
+    overdraft_charges: Decimal | None
+
+
+class PlanActualReport(BaseModel):
+    plan_id: UUID
+    name: str | None
+    from_date: date
+    to_date: date
+    currency: str
+    totals: dict[str, PlanActualComparison]
+    entries: list[PlanActualEntry]
+    savings_by_institution: list[PlanActualInstitution]
+    loans: list[PlanActualLoan]
+
+
+async def _load_plan_actual_report(pool: asyncpg.Pool | None, *, user_id: UUID, plan_id: UUID) -> dict:
+    _require_pool(pool)
+    try:
+        plan = await get_money_plan(pool, user_id=user_id, plan_id=plan_id, for_report=True)
+        if plan is not None:
+            return build_plan_actual_report(plan)
+    except Exception:
+        logger.exception("Unexpected error building Plan vs Actual report for user %s and plan %s", user_id, plan_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+
+    raise HTTPException(status_code=404, detail="Plan not found")
+
+
+@router.get("/plan-vs-actual", response_model=PlanActualReport)
+async def get_plan_actual_report_endpoint(
+    plan_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    return await _load_plan_actual_report(pool, user_id=user_id, plan_id=plan_id)
+
+
+@router.get("/plan-vs-actual/export.csv")
+async def export_plan_actual_csv_endpoint(
+    plan_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> Response:
+    report = await _load_plan_actual_report(pool, user_id=user_id, plan_id=plan_id)
+    return _csv_response(REPORT_COLUMNS, plan_actual_export_rows(report), filename="plan-vs-actual.csv")
+
+
+@router.get("/plan-vs-actual/export.pdf")
+async def export_plan_actual_pdf_endpoint(
+    plan_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> Response:
+    report = await _load_plan_actual_report(pool, user_id=user_id, plan_id=plan_id)
+    pdf = build_simple_table_pdf(
+        "Plan vs Actual", REPORT_COLUMNS, plan_actual_export_rows(report),
+        subtitle=escape(report["name"]) if report["name"] else None,
+        from_date=report["from_date"], to_date=report["to_date"],
+    )
+    return _pdf_response(pdf, filename="plan-vs-actual.pdf")

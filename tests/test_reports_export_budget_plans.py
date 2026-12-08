@@ -1,20 +1,9 @@
-"""GET /reports/budget-plans/export.csv|.pdf (ab-152) - CSV/PDF exports
-of budget plans whose window overlaps the given from/to range, mocked at
-the app.api.reports.get_budget_plans_report layer, same convention as
-every other report export test in this suite.
-
-The window-overlap filter's own correctness (a plan that starts before
-`from` but ends inside the range is still included) is covered at the
-repository level in tests/test_reports_aggregation.py
-(filter_budget_plans_by_window) - this file only exercises the HTTP
-layer (auth, 503, Content-Type/Content-Disposition, row/column shape,
-filter forwarding).
-"""
+"""Budget Plans Summary and its CSV and PDF exports."""
 
 import csv
 import io
 import logging
-from datetime import datetime, timezone
+from datetime import date
 from decimal import Decimal
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -49,28 +38,29 @@ def fake_user():
 
 
 def _plans():
-    return [
-        {
-            "id": str(uuid4()),
-            "name": "This month",
-            "starts_at": datetime(2026, 9, 1, tzinfo=timezone.utc),
-            "ends_at": datetime(2026, 9, 30, tzinfo=timezone.utc),
-            "total_cap": Decimal("5000.00"),
-            "currency": "KES",
-            "money_in": Decimal("15000.00"),
-            "money_out": Decimal("4200.00"),
-        },
-        {
-            "id": str(uuid4()),
-            "name": None,
-            "starts_at": datetime(2026, 8, 15, tzinfo=timezone.utc),
-            "ends_at": datetime(2026, 9, 10, tzinfo=timezone.utc),
-            "total_cap": None,
-            "currency": "KES",
-            "money_in": Decimal("0.00"),
-            "money_out": Decimal("0.00"),
-        },
-    ]
+    return [{
+        "id": uuid4(),
+        "first_day": date(2026, 9, 1),
+        "last_day": date(2026, 9, 30),
+        "currency": "KES",
+        "planned_money_in": Decimal("15000.00"),
+        "planned_money_out": Decimal("5000.00"),
+        "actual_money_in": Decimal("12000.00"),
+        "actual_money_out": Decimal("4200.00"),
+    }]
+
+
+def test_budget_plans_summary_returns_the_same_data_as_exports(client, fake_user, fake_pool, monkeypatch):
+    monkeypatch.setattr("app.api.reports.get_budget_plans_report", AsyncMock(return_value=_plans()))
+
+    response = client.get("/reports/budget-plans")
+
+    assert response.status_code == 200
+    row, = response.json()
+    assert row["first_day"] == "2026-09-01"
+    assert row["last_day"] == "2026-09-30"
+    assert row["planned_money_out"] == "5000.00"
+    assert row["actual_money_out"] == "4200.00"
 
 
 # --- CSV -------------------------------------------------------------------
@@ -96,12 +86,10 @@ def test_export_budget_plans_csv_success_shape_and_rows(client, fake_user, fake_
     assert response.headers["content-disposition"] == 'attachment; filename="budget-plans.csv"'
 
     rows = list(csv.reader(io.StringIO(response.text)))
-    assert rows[0] == ["Plan Name", "Window (start - end)", "Total Cap", "Money In", "Money Out", "Saved"]
-    assert rows[1] == ["This month", "2026-09-01 - 2026-09-30", "5000.00", "15000.00", "4200.00", "0"]
-    # A plan with no name and no total_cap falls back to the em dash
-    # placeholder, same convention as build_csv_rows' own "—" for an
-    # empty category column.
-    assert rows[2] == ["—", "2026-08-15 - 2026-09-10", "—", "0.00", "0.00", "0"]
+    assert rows == [
+        ["Window", "Planned Money In", "Planned Money Out", "Actual Money In", "Actual Money Out"],
+        ["2026-09-01 - 2026-09-30", "15000.00", "5000.00", "12000.00", "4200.00"],
+    ]
 
 
 def test_export_budget_plans_csv_forwards_from_to_filters(client, fake_user, fake_pool, monkeypatch):

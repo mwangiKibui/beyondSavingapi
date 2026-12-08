@@ -54,7 +54,7 @@ async def get_categorised_here_rows(pool: asyncpg.Pool | asyncpg.Connection, *, 
                t.account_id, a.provider, a.nickname AS account_nickname, si.file_name,
                si.created_at AS import_created_at, t.handled_as, t.handled_reason,
                t.sub_ledger_id, sl.name AS sub_ledger_name, sl.role AS sub_ledger_role,
-               al.category_id, al.loan_id, al.loan_role, al.transfer_reason_id, tr.name AS transfer_reason_name,
+               al.category_id, al.loan_id, al.loan_role, al.money_plan_entry_id, al.money_plan_id, al.transfer_reason_id, tr.name AS transfer_reason_name,
                COALESCE(al.source_account_id, dest_sl.account_id) AS source_account_id,
                al.source_sub_ledger_id, sa.nickname AS source_account_name, al.source_description, al.note,
                al.apply_id, ca.created_at AS applied_at
@@ -173,6 +173,8 @@ async def insert_applied_allocations(
     source_sub_ledger_id: UUID | None = None,
     note: str | None = None,
     loan_id: UUID | None = None, loan_role: str | None = None,
+    money_plan_entry_id: UUID | None = None,
+    money_plan_id: UUID | None = None,
 ) -> None:
     """One allocation per row for its whole remaining amount, tagged with
     the apply so undo removes exactly these. A transfer (ab-285) carries
@@ -182,8 +184,8 @@ async def insert_applied_allocations(
         """
         INSERT INTO allocations
             (transaction_id, category_id, transfer_reason_id, source_account_id, source_description,
-             original_amount, original_currency, amount, currency, apply_id, note, loan_id, loan_role, source_sub_ledger_id)
-        SELECT transaction_id, $2, $6, $7, $8, amount, currency, amount, currency, $1, $9, $10, $11, $12
+             original_amount, original_currency, amount, currency, apply_id, note, loan_id, loan_role, source_sub_ledger_id, money_plan_entry_id, money_plan_id)
+        SELECT transaction_id, $2, $6, $7, $8, amount, currency, amount, currency, $1, $9, $10, $11, $12, $13, $14
         FROM UNNEST($3::uuid[], $4::numeric[], $5::text[]) AS t(transaction_id, amount, currency)
         """,
         apply_id,
@@ -194,7 +196,7 @@ async def insert_applied_allocations(
         transfer_reason_id,
         source_account_id,
         source_description,
-        note, loan_id, loan_role, source_sub_ledger_id,
+        note, loan_id, loan_role, source_sub_ledger_id, money_plan_entry_id, money_plan_id,
     )
 
 
