@@ -20,15 +20,19 @@ _BUCKETS = {
 }
 
 
+def plan_entry_bucket(entry) -> str:
+    if entry["kind"] == "income":
+        return "income"
+    return _BUCKETS.get(entry["entry_type"], "spending")
+
+
 def _entry_key(entry) -> tuple[str, str, UUID] | None:
     if entry["entry_type"] == "loan_repayment" and entry["loan_id"]:
         return "loan_repayments", "loan", entry["loan_id"]
     if entry["entry_type"] == "saving" and entry["account_id"]:
         return "savings", "account", entry["account_id"]
     if entry["category_id"]:
-        kind = "spending" if entry["kind"] == "expense" else "income"
-        bucket = _BUCKETS.get(entry["entry_type"], kind)
-        return bucket, "category", entry["category_id"]
+        return plan_entry_bucket(entry), "category", entry["category_id"]
     return None
 
 
@@ -43,7 +47,9 @@ def plan_actuals(
 ) -> tuple[dict[str, Decimal], dict[UUID, Decimal]]:
     totals = dict.fromkeys(_BUCKETS.values(), ZERO)
     by_key = defaultdict(list)
+    entry_buckets = {}
     for entry in entries:
+        entry_buckets[entry["id"]] = plan_entry_bucket(entry)
         key = _entry_key(entry)
         if key is not None:
             by_key[key].append(entry["id"])
@@ -80,6 +86,11 @@ def plan_actuals(
                 continue
             if bucket != "savings":
                 totals[bucket] += amount
+            explicit_id = row.get("money_plan_entry_id")
+            if explicit_id is not None:
+                if entry_buckets.get(explicit_id) == bucket:
+                    actuals[explicit_id] = actuals.get(explicit_id, ZERO) + amount
+                continue
             linked = []
             if kind == "loan_repayment" and row["loan_id"] is not None:
                 linked = by_key.get((bucket, "loan", row["loan_id"]), [])

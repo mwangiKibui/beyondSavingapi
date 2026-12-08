@@ -66,14 +66,14 @@ async def insert_handled_allocations(conn: asyncpg.Connection, *, allocations: l
         """
         INSERT INTO allocations (
             transaction_id, category_id, transfer_reason_id, source_account_id, source_description,
-            original_amount, original_currency, amount, currency, loan_id, loan_role
+            original_amount, original_currency, amount, currency, loan_id, loan_role, money_plan_entry_id
         )
         SELECT transaction_id, category_id, transfer_reason_id, source_account_id, source_description,
-               amount, currency, amount, currency, loan_id, loan_role
+               amount, currency, amount, currency, loan_id, loan_role, money_plan_entry_id
         FROM UNNEST($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[], $6::numeric[], $7::text[],
-                    $8::uuid[], $9::text[])
+                    $8::uuid[], $9::text[], $10::uuid[])
             AS a(transaction_id, category_id, transfer_reason_id, source_account_id, source_description, amount, currency,
-                 loan_id, loan_role)
+                 loan_id, loan_role, money_plan_entry_id)
         """,
         [a["transaction_id"] for a in allocations],
         [a.get("category_id") for a in allocations],
@@ -84,6 +84,7 @@ async def insert_handled_allocations(conn: asyncpg.Connection, *, allocations: l
         [a["currency"] for a in allocations],
         [a.get("loan_id") for a in allocations],
         [a.get("loan_role") for a in allocations],
+        [a.get("money_plan_entry_id") for a in allocations],
     )
 
 
@@ -173,12 +174,14 @@ async def get_handled_transaction(conn: asyncpg.Connection, *, transaction_id: U
     when it's a paired transfer. None when it isn't the user's."""
     row = await conn.fetchrow(
         """
-        SELECT t.id, t.account_id, a.provider, a.account_type, t.direction, t.amount, t.currency, t.description,
+        SELECT t.id, t.account_id, a.provider, a.account_type, t.direction, t.amount, t.currency, t.description, t.txn_date,
                t.handled_as, t.handled_reason, t.transfer_group_id, sl.role AS sub_ledger_role,
                (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(al.loan_id::text)::uuid END
                 FROM allocations al WHERE al.transaction_id=t.id) AS loan_id,
                (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(al.loan_role) END
                 FROM allocations al WHERE al.transaction_id=t.id) AS loan_role,
+               (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(al.money_plan_entry_id::text)::uuid END
+                FROM allocations al WHERE al.transaction_id=t.id) AS money_plan_entry_id,
                (SELECT o.id FROM transactions o
                 WHERE t.transfer_group_id IS NOT NULL AND o.transfer_group_id = t.transfer_group_id AND o.id <> t.id
                 LIMIT 1) AS paired_transaction_id

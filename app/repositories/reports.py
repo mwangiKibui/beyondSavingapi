@@ -92,7 +92,7 @@ async def fetch_report_rows(pool: asyncpg.Pool | asyncpg.Connection, filters: Re
             sl.role AS sub_ledger_role,
             acc.account_type,
             acc.nickname AS account_nickname,
-            a.id AS allocation_id, a.loan_role, a.loan_id, a.source_account_id,
+            a.id AS allocation_id, a.loan_role, a.loan_id, a.source_account_id, a.money_plan_entry_id,
             a.category_id,
             c.name AS category_name,
             c.type AS category_type,

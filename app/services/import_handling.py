@@ -40,9 +40,10 @@ from app.repositories.row_handling import (
     set_transfer_group,
     unlink_transfer,
 )
-from app.services.allocations import CATEGORY_TYPE_FOR_DIRECTION
+from app.services.allocations import CATEGORY_TYPE_FOR_DIRECTION, AllocationRejected
 from app.services.loan_allocations import LoanRole, owned_loans, validate_category, validate_link
 from app.services.closed_periods import assert_open, closed_ids
+from app.services.plan_entry_links import split_link_kind, validate_plan_entry_link
 from app.services.merchant_keys import extract_key
 from app.services.row_handling import (
     BETWEEN_MY_ACCOUNTS,
@@ -408,6 +409,7 @@ async def unpair_hand_filed(
 async def change_handled_category(
     conn: asyncpg.Connection, *, transaction_id: UUID, user_id: UUID, category_id: UUID,
     loan_id: UUID | None = None, loan_role: LoanRole | None = None, change_loan: bool = False,
+    money_plan_entry_id: UUID | None = None, change_plan_entry: bool = False,
 ) -> dict:
     """Files a handled charge or loan row under another of the user's
     categories. The row stays handled."""
@@ -429,6 +431,18 @@ async def change_handled_category(
         raise HandlingRejected(422, "The category's type doesn't match the row's direction")
     if float(row["amount"]) <= 0:
         raise HandlingRejected(422, "A zero-amount row can't be categorised")
+    if not change_plan_entry:
+        money_plan_entry_id = row.get("money_plan_entry_id")
+    if money_plan_entry_id is not None:
+        try:
+            await validate_plan_entry_link(
+                conn, user_id=user_id, entry_id=money_plan_entry_id, transactions=[row],
+                kind=split_link_kind(row, category=category, loan_role=loan_role), loan_id=loan_id,
+            )
+        except AllocationRejected:
+            if change_plan_entry:
+                raise
+            money_plan_entry_id = None
     await assert_open(conn, [row["id"]])
     await delete_allocations(conn, transaction_ids=[row["id"]])
     await insert_handled_allocations(
@@ -439,9 +453,13 @@ async def change_handled_category(
             **({"loan_id": loan_id, "loan_role": loan_role} if loan_id else {}),
             "amount": float(row["amount"]),
             "currency": row["currency"],
+            **({"money_plan_entry_id": money_plan_entry_id} if money_plan_entry_id else {}),
         }],
     )
-    return {"transaction_id": row["id"], "category_id": category["id"], "category_name": category["name"]}
+    return {
+        "transaction_id": row["id"], "category_id": category["id"], "category_name": category["name"],
+        "money_plan_entry_id": money_plan_entry_id,
+    }
 
 
 async def handle_import_by_id(pool: asyncpg.Pool, *, import_id: UUID, secret: str) -> HandleResult | None:

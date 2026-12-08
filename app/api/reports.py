@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
+from xml.sax.saxutils import escape
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -14,6 +15,7 @@ from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.security import get_current_user_id
 from app.repositories.accounts import get_account
+from app.repositories.money_plans import get_money_plan
 from app.repositories.reports import (
     ReportFilters,
     build_report,
@@ -29,6 +31,7 @@ from app.repositories.reports import (
     get_transfers,
     resolve_report_currency,
 )
+from app.services.plan_actual_report import REPORT_COLUMNS, build_plan_actual_report, plan_actual_export_rows
 from app.services.report_pdf import build_report_pdf, build_simple_table_pdf
 
 logger = logging.getLogger(__name__)
@@ -923,3 +926,89 @@ async def export_transaction_statement_pdf_endpoint(
         to_date=to_date,
     )
     return _pdf_response(pdf_bytes, filename="transaction-statement.pdf")
+
+
+class PlanActualComparison(BaseModel):
+    planned: Decimal
+    actual: Decimal | None
+    difference: Decimal | None
+
+
+class PlanActualEntry(PlanActualComparison):
+    id: UUID
+    label: str
+    kind: Literal["income", "expense"]
+    entry_type: Literal["general", "saving", "loan_repayment"]
+
+
+class PlanActualInstitution(PlanActualComparison):
+    institution: str
+
+
+class PlanActualLoan(BaseModel):
+    loan_id: UUID
+    lender: str
+    kind: Literal["loan", "overdraft"] | None
+    planned_repayment: Decimal
+    actual_repayment: Decimal | None
+    balance: Decimal | None
+    overdraft_charges: Decimal | None
+
+
+class PlanActualReport(BaseModel):
+    plan_id: UUID
+    name: str | None
+    from_date: date
+    to_date: date
+    currency: str
+    totals: dict[str, PlanActualComparison]
+    entries: list[PlanActualEntry]
+    savings_by_institution: list[PlanActualInstitution]
+    loans: list[PlanActualLoan]
+
+
+async def _load_plan_actual_report(pool: asyncpg.Pool | None, *, user_id: UUID, plan_id: UUID) -> dict:
+    _require_pool(pool)
+    try:
+        plan = await get_money_plan(pool, user_id=user_id, plan_id=plan_id, for_report=True)
+        if plan is not None:
+            return build_plan_actual_report(plan)
+    except Exception:
+        logger.exception("Unexpected error building Plan vs Actual report for user %s and plan %s", user_id, plan_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+
+    raise HTTPException(status_code=404, detail="Plan not found")
+
+
+@router.get("/plan-vs-actual", response_model=PlanActualReport)
+async def get_plan_actual_report_endpoint(
+    plan_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    return await _load_plan_actual_report(pool, user_id=user_id, plan_id=plan_id)
+
+
+@router.get("/plan-vs-actual/export.csv")
+async def export_plan_actual_csv_endpoint(
+    plan_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> Response:
+    report = await _load_plan_actual_report(pool, user_id=user_id, plan_id=plan_id)
+    return _csv_response(REPORT_COLUMNS, plan_actual_export_rows(report), filename="plan-vs-actual.csv")
+
+
+@router.get("/plan-vs-actual/export.pdf")
+async def export_plan_actual_pdf_endpoint(
+    plan_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> Response:
+    report = await _load_plan_actual_report(pool, user_id=user_id, plan_id=plan_id)
+    pdf = build_simple_table_pdf(
+        "Plan vs Actual", REPORT_COLUMNS, plan_actual_export_rows(report),
+        subtitle=escape(report["name"]) if report["name"] else None,
+        from_date=report["from_date"], to_date=report["to_date"],
+    )
+    return _pdf_response(pdf, filename="plan-vs-actual.pdf")

@@ -67,7 +67,7 @@ async def get_import_rows(
                pair.id AS paired_transaction_id, pair.txn_date AS paired_txn_date,
                pair.account_nickname AS paired_account_nickname,
                COALESCE(alloc.total, 0) AS allocated,
-               alloc.category_id, alloc.loan_id, alloc.loan_role, alloc.transfer_reason_id, alloc.transfer_reason_name,
+               alloc.category_id, alloc.loan_id, alloc.loan_role, alloc.money_plan_entry_id, alloc.transfer_reason_id, alloc.transfer_reason_name,
                alloc.source_account_id, alloc.source_sub_ledger_id, alloc.source_account_name, alloc.source_description, alloc.note,
                COALESCE(alloc.category_count, 0) AS category_count,
                COALESCE(alloc.has_uncategorised, false) AS has_uncategorised
@@ -78,6 +78,8 @@ async def get_import_rows(
                         THEN MIN(al.category_id::text)::uuid END AS category_id,
                    CASE WHEN COUNT(al.loan_id) = COUNT(*) AND COUNT(DISTINCT al.loan_id) = 1
                         AND COUNT(DISTINCT al.loan_role) = 1 THEN MIN(al.loan_id::text)::uuid END AS loan_id,
+                   CASE WHEN COUNT(al.money_plan_entry_id) = COUNT(*) AND COUNT(DISTINCT al.money_plan_entry_id) = 1
+                        THEN MIN(al.money_plan_entry_id::text)::uuid END AS money_plan_entry_id,
                    CASE WHEN COUNT(al.loan_role) = COUNT(*) AND COUNT(DISTINCT al.loan_role) = 1
                         THEN MIN(al.loan_role) END AS loan_role,
                    COUNT(DISTINCT al.category_id) AS category_count,
