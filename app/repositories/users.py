@@ -7,6 +7,15 @@ from app.repositories.categories import seed_default_categories
 from app.repositories.transfer_reasons import seed_default_transfer_reasons
 
 
+# Accounts created before verification was enabled may not have a stored deadline.
+_VERIFICATION_DEADLINE = "COALESCE(verification_required_from, created_at + interval '14 days')"
+_VERIFICATION_FIELDS = f"""
+    email_verified_at IS NOT NULL AS email_verified,
+    {_VERIFICATION_DEADLINE} AS verification_required_from,
+    (email_verified_at IS NULL AND {_VERIFICATION_DEADLINE} <= now()) AS verification_blocked
+"""
+
+
 class EmailAlreadyExists(Exception):
     pass
 
@@ -30,8 +39,8 @@ async def create_user(
             try:
                 row = await conn.fetchrow(
                     """
-                    INSERT INTO users (email, first_name, last_name, password_hash)
-                    VALUES ($1, $2, $3, $4)
+                    INSERT INTO users (email, first_name, last_name, password_hash, verification_required_from)
+                    VALUES ($1, $2, $3, $4, now() + interval '7 days')
                     RETURNING id, email, first_name, last_name, default_currency, near_threshold, created_at, session_version
                     """,
                     email,
@@ -58,14 +67,22 @@ async def get_user_by_email(pool: asyncpg.Pool, email: str) -> dict | None:
 
 async def get_user_by_id(pool: asyncpg.Pool, user_id: UUID) -> dict | None:
     row = await pool.fetchrow(
-        """
-        SELECT id, email, first_name, last_name, default_currency, near_threshold, created_at, role, session_version
+        f"""
+        SELECT id, email, first_name, last_name, default_currency, near_threshold, created_at, role, session_version,
+               {_VERIFICATION_FIELDS}
         FROM users
         WHERE id = $1
         """,
         user_id,
     )
     return dict(row) if row else None
+
+
+async def get_cookie_session_user(pool: asyncpg.Pool, user_id: UUID) -> asyncpg.Record | None:
+    return await pool.fetchrow(
+        f"SELECT session_version, {_VERIFICATION_FIELDS} FROM users WHERE id = $1",
+        user_id,
+    )
 
 
 async def list_users(
@@ -107,18 +124,29 @@ async def update_user_profile(
     pool: asyncpg.Pool, *, user_id: UUID, first_name: str, last_name: str, email: str
 ) -> dict | None:
     try:
-        row = await pool.fetchrow(
-            """
-            UPDATE users
-            SET first_name = $1, last_name = $2, email = $3, updated_at = now()
-            WHERE id = $4
-            RETURNING id, email, first_name, last_name, default_currency, near_threshold, created_at, role
-            """,
-            first_name,
-            last_name,
-            email,
-            user_id,
-        )
+        async with pool.acquire() as conn, conn.transaction():
+            previous_email = await conn.fetchval("SELECT email FROM users WHERE id = $1 FOR UPDATE", user_id)
+            if previous_email is None:
+                return None
+            changed = previous_email.lower() != email.lower()
+            row = await conn.fetchrow(
+                f"""
+                UPDATE users
+                SET first_name = $1, last_name = $2, email = $3, updated_at = now(),
+                    email_verified_at = CASE WHEN $5 THEN NULL ELSE email_verified_at END,
+                    verification_required_from = CASE WHEN $5 THEN now() + interval '7 days'
+                                                      ELSE verification_required_from END
+                WHERE id = $4
+                RETURNING id, email, first_name, last_name, default_currency, near_threshold, created_at, role,
+                          {_VERIFICATION_FIELDS}
+                """,
+                first_name, last_name, email, user_id, changed,
+            )
+            if changed:
+                await conn.execute(
+                    "UPDATE email_verification_tokens SET consumed_at = now() WHERE user_id = $1 AND consumed_at IS NULL",
+                    user_id,
+                )
     except asyncpg.UniqueViolationError as exc:
         raise EmailAlreadyExists(email) from exc
     return dict(row) if row else None

@@ -1,6 +1,5 @@
 import logging
 import secrets
-import smtplib
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 from unicodedata import category
@@ -8,7 +7,7 @@ from uuid import UUID
 
 import asyncpg
 import bcrypt
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from pydantic import AfterValidator, BaseModel, EmailStr, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -18,6 +17,9 @@ from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.login_limits import LoginRateLimited, check_login_limit, clear_failed_logins
 from app.core.security import AuthContext, get_auth_context
 from app.core.sessions import bearer_allowed, clear_admin_session, clear_session, encode_session, set_session
+from app.repositories.email_verification import (
+    VerificationRateLimited, consume_verification_token, issue_verification_token,
+)
 from app.repositories.impersonation_audit import end_impersonation_session
 from app.repositories.password_reset_tokens import (
     consume_password_reset_token,
@@ -26,7 +28,8 @@ from app.repositories.password_reset_tokens import (
 )
 from app.repositories.users import EmailAlreadyExists, bump_session_version, create_user, get_user_by_email
 
-from app.services.email import send_password_reset_email
+from app.services.email import send_password_reset_email, send_verification_email
+from app.services.email.sender import deliver_account_email
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +69,7 @@ class UserResponse(BaseModel):
 
 @router.post("/signup", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def signup(
-    payload: SignUpRequest, response: Response, pool: asyncpg.Pool | None = Depends(get_pool)
+    payload: SignUpRequest, response: Response, background_tasks: BackgroundTasks, pool: asyncpg.Pool | None = Depends(get_pool)
 ) -> dict:
     if pool is None:
         logger.error("Database pool unavailable")
@@ -91,6 +94,11 @@ async def signup(
     except Exception as exc:
         logger.exception("Could not create user")
         raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE) from exc
+
+    try:
+        await _queue_verification_email(pool, user["id"], background_tasks)
+    except Exception:
+        logger.exception("Could not prepare verification email for new user %s", user["id"])
 
     clear_admin_session(response)
     set_session(response, *encode_session(user["id"], user["session_version"]))
@@ -182,7 +190,7 @@ RESET_MESSAGE = "If an account exists for that email, a password reset link has 
 
 @router.post("/password-reset", response_model=PasswordResetResponse)
 async def request_password_reset(
-    payload: PasswordResetRequest, pool: asyncpg.Pool | None = Depends(get_pool)
+    payload: PasswordResetRequest, background_tasks: BackgroundTasks, pool: asyncpg.Pool | None = Depends(get_pool)
 ) -> PasswordResetResponse:
     if pool is None:
         logger.error("Database pool unavailable")
@@ -200,11 +208,7 @@ async def request_password_reset(
             pool, user_id=user["id"], token=token, expires_at=expires_at
         )
         reset_link = f"{settings.frontend_url.rstrip('/')}/reset-password?token={token}"
-        try:
-            await run_in_threadpool(send_password_reset_email, settings, user["email"], reset_link)
-        except (OSError, smtplib.SMTPException, RuntimeError) as exc:
-            # Keep the public response identical and avoid logging credentials or reset links.
-            logger.error("Password reset email delivery failed: %s", type(exc).__name__)
+        background_tasks.add_task(deliver_account_email, send_password_reset_email, settings, user["email"], reset_link)
 
     return PasswordResetResponse(message=RESET_MESSAGE)
 
@@ -251,3 +255,54 @@ async def confirm_password_reset(
 
     clear_session(response)
     return PasswordResetResponse(message="Your password has been reset. You can now log in.")
+
+
+async def _queue_verification_email(
+    pool: asyncpg.Pool, user_id: UUID, background_tasks: BackgroundTasks,
+) -> None:
+    issued = await issue_verification_token(pool, user_id)
+    if issued is None:
+        return
+    recipient, token = issued
+    settings = get_settings()
+    link = f"{settings.frontend_url.rstrip('/')}/verify-email?token={token}"
+    background_tasks.add_task(deliver_account_email, send_verification_email, settings, recipient, link)
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/verify-email", status_code=204)
+async def verify_email(
+    payload: VerifyEmailRequest, pool: asyncpg.Pool | None = Depends(get_pool),
+) -> None:
+    if pool is None:
+        raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE)
+    try:
+        verified = await consume_verification_token(pool, payload.token)
+    except Exception as exc:
+        logger.exception("Could not complete email verification")
+        raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE) from exc
+
+    if not verified:
+        raise HTTPException(status_code=400, detail="This link has expired or has already been used")
+
+
+@router.post("/verify-email/resend", status_code=204)
+async def resend_verification_email(
+    background_tasks: BackgroundTasks,
+    ctx: AuthContext = Depends(get_auth_context),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> None:
+    if ctx.impersonated_by is not None:
+        raise HTTPException(status_code=403, detail="Exit impersonation first")
+    if pool is None:
+        raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE)
+    try:
+        await _queue_verification_email(pool, ctx.user_id, background_tasks)
+    except VerificationRateLimited as exc:
+        raise HTTPException(status_code=429, detail="Too many confirmation emails. Try again later.") from exc
+    except Exception as exc:
+        logger.exception("Could not prepare verification email for user %s", ctx.user_id)
+        raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE) from exc

@@ -24,6 +24,9 @@ services:
       SMTP_USERNAME: ${SMTP_USERNAME:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-no-reply@example.com}
+      EMAIL_FROM_ACCOUNT: ${EMAIL_FROM_ACCOUNT:-}
+      EMAIL_FROM_ALERTS: ${EMAIL_FROM_ALERTS:-}
+      EMAIL_ACCOUNT_STREAM: ${EMAIL_ACCOUNT_STREAM:-}
     volumes:
       - ./app:/srv/app
     depends_on:

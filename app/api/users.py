@@ -40,6 +40,9 @@ class UserProfileResponse(BaseModel):
     created_at: datetime
     role: str
     impersonating: ImpersonationInfo | None = None
+    email_verified: bool = False
+    verification_required_from: datetime | None = None
+    verification_blocked: bool = False
 
 
 class UpdateProfileRequest(BaseModel):
