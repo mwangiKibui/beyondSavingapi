@@ -1,4 +1,5 @@
 import os
+import smtplib
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -159,3 +160,15 @@ async def test_tokens_are_hashed_expire_and_cannot_be_reused_after_email_changes
             assert not await consume_verification_token(pool, old_token)
         finally:
             await pool.execute("DELETE FROM users WHERE id = $1", user_id)
+
+
+def test_sender_retries_a_dropped_smtp_greeting(monkeypatch):
+    connection = MagicMock()
+    smtp = MagicMock(side_effect=[smtplib.SMTPServerDisconnected("timed out"), connection])
+    monkeypatch.setattr("app.services.email.sender.smtplib.SMTP", smtp)
+    settings = get_settings().model_copy(update={"smtp_host": "mailpit", "smtp_starttls": False})
+
+    send_verification_email(settings, "user@example.com", "http://localhost/verify-email?token=test")
+
+    assert [attempt.kwargs["timeout"] for attempt in smtp.call_args_list] == [5, 15]
+    connection.__enter__.return_value.send_message.assert_called_once()

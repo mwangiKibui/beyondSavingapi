@@ -35,7 +35,12 @@ def send_email(
     if html:
         message.add_alternative(html, subtype="html")
 
-    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=5) as client:
+    try:
+        connection = smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=5)
+    except smtplib.SMTPServerDisconnected:
+        # Retry a dropped greeting before any message has been submitted.
+        connection = smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15)
+    with connection as client:
         if settings.smtp_starttls:
             client.starttls(context=ssl.create_default_context())
         if settings.smtp_username:
