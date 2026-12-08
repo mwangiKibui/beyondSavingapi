@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     # startup. Off in the test suite.
     seed_builtin_profiles: bool = True
     jwt_secret: str
+    auth_allow_bearer: bool = False
     jwt_algorithm: str = "HS256"
     # Keys the HMAC that hashes private category-suggestion keys (account
     # references, people on transfers) before they're stored (ab-253).

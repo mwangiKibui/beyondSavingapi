@@ -7,6 +7,8 @@ os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 os.environ.setdefault("STORAGE_ENDPOINT", "http://localhost:9000")
 os.environ.setdefault("STORAGE_ACCESS_KEY", "test")
 os.environ.setdefault("STORAGE_SECRET_KEY", "test")
+os.environ.setdefault("APP_ENV", "test")
+os.environ.setdefault("AUTH_ALLOW_BEARER", "true")
 os.environ.setdefault("JWT_SECRET", "test-secret")
 os.environ.setdefault("SUGGESTION_KEY_SECRET", "test-suggestion-secret")
 # ab-313: tests never write built-in profiles into whatever DB is reachable.

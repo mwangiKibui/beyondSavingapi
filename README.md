@@ -182,3 +182,20 @@ For a deployed SMTP relay such as Postmark, set `SMTP_HOST`, `SMTP_PORT`,
 `SMTP_STARTTLS=true`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM`
 using the relay's credentials and verified sender. Use the deployed UI URL
 for `FRONTEND_URL`.
+
+
+### Cookie sessions
+
+Apply database migration 072 or later before deploying the API. Deploy the
+matching UI with it. The UI uses a same-origin Next.js proxy so it can read
+the CSRF cookie and send it as `X-CSRF-Token` on writes. If configuring a
+different proxy, keep the UI and API on the same site and route API calls
+through the UI origin. Use HTTPS outside development and list exact frontend
+origins in `CORS_ORIGINS`.
+
+Redis enforces sign-in limits by client IP and by failed attempts per email.
+Configure the API server to trust forwarded client addresses only from your
+reverse proxy. During development and tests, set `AUTH_ALLOW_BEARER=true`
+for transitional Bearer clients. Production always uses cookies.
+
+Existing browser sessions sign in again once following the cutover.

@@ -24,6 +24,12 @@ def fake_pool():
     app.dependency_overrides.pop(get_pool, None)
 
 
+@pytest.fixture(autouse=True)
+def login_limits(monkeypatch):
+    for name in ("check_login_limit", "clear_failed_logins"):
+        monkeypatch.setattr(f"app.api.auth.{name}", AsyncMock())
+
+
 def _hashed(password: str) -> str:
     return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 
@@ -74,7 +80,7 @@ def test_login_returns_503_when_db_unreachable(client):
 def test_login_success_returns_valid_jwt(client, monkeypatch, fake_pool):
     user_id = uuid4()
     mock_get_user = AsyncMock(
-        return_value={"id": user_id, "email": "demo@example.com", "password_hash": _hashed("password123")}
+        return_value={"id": user_id, "email": "demo@example.com", "password_hash": _hashed("password123"), "session_version": 1}
     )
     monkeypatch.setattr("app.api.auth.get_user_by_email", mock_get_user)
 
