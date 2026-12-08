@@ -188,3 +188,37 @@ async def test_no_allocation_can_link_to_an_open_plan(loan_client):  # noqa: F81
     retained = await client.get(route)
     assert retained.status_code == 200, retained.text
     assert retained.json()["allocations"][0]["money_plan_id"] is None
+
+
+async def test_upload_plan_links_choose_the_shortest_matching_window_per_row(loan_client):
+    client, conn, owner, _, cash, _ = loan_client
+    category = await conn.fetchval(
+        "INSERT INTO categories (user_id, name, type) VALUES ($1, 'Fuel for upload', 'expense') RETURNING id",
+        owner,
+    )
+    wide = await plan_entry(conn, owner, amount=5000, category=category, duration=7)
+    narrow = await plan_entry(conn, owner, amount=100, category=category, duration=2)
+    import_id = await conn.fetchval("""
+        INSERT INTO statement_imports(account_id,file_name,storage_key,status)
+        VALUES ($1,'Fuel statement','fuel-statement','parsed') RETURNING id
+    """, cash)
+    first, second = [await payment(conn, cash) for _ in range(2)]
+    await conn.execute("UPDATE transactions SET import_id=$1 WHERE id=ANY($2::uuid[])", import_id, [first, second])
+    await conn.execute("UPDATE transactions SET txn_date=current_date+3 WHERE id=$1", second)
+
+    applied = await client.post("/category-applies", json={
+        "import_id": str(import_id),
+        "groups": [{"transaction_ids": [first, second], "category_id": str(category)}],
+    })
+    assert applied.status_code == 201, applied.text
+    review = await client.get(f"/statement-imports/{import_id}/review")
+    assert review.status_code == 200, review.text
+    lines = {row["transaction_id"]: row for group in review.json()["items"] for row in group["rows"]}
+    assert lines[first]["money_plan_entry_id"] == narrow
+    assert lines[second]["money_plan_entry_id"] == wide
+    path = f"/transactions/{first}/allocations/{lines[first]['plan_allocations'][0]['id']}"
+    changed = await client.patch(path, json={"money_plan_entry_id": wide})
+    assert changed.status_code == 200, changed.text
+    cleared = await client.patch(path, json={"money_plan_entry_id": None})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["allocations"][0]["money_plan_entry_id"] is None

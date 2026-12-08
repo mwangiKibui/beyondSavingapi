@@ -45,6 +45,7 @@ from app.repositories.statement_imports import (
 from app.repositories import closed_periods as closed_periods_repo
 from app.services.closed_periods import PeriodClosed, assert_import_open, assert_open
 from app.repositories.notifications import generate_budget_alerts
+from app.services.money_plan_alerts import evaluate_plan_alerts
 from app.repositories.sub_ledgers import list_sub_ledgers
 from app.services.ai_categories import load_ai_context, lookup_status, queue_lookup, running_lookups
 from app.services.inference import inference_enabled
@@ -924,6 +925,11 @@ async def confirm_statement_import_endpoint(
             )
     except Exception:
         logger.error("Unexpected error generating budget alerts after confirm, user %s", user_id, exc_info=True)
+
+    try:
+        await evaluate_plan_alerts(pool, user_id=user_id)
+    except Exception:
+        logger.exception("Could not evaluate Planner spending alerts for user %s", user_id)
 
     return {
         "allocated": result.allocated,

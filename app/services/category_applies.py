@@ -88,7 +88,7 @@ from app.services.payee_groups import (
     group_suggestion,
     payee_group_key,
 )
-from app.services.plan_entry_links import split_link_kind, validate_open_plan_link, validate_plan_entry_link
+from app.services.plan_entry_links import suggest_upload_plan_entries, split_link_kind, validate_open_plan_link, validate_plan_entry_link
 from app.services.suggestion_learning import ConfirmedRow, plan_learning
 
 
@@ -137,6 +137,7 @@ class ApplyGroup:
     money_plan_entry_id: UUID | None = None
     money_plan_id: UUID | None = None
     # Captured from a locked row before replacing its automatic handling.
+    skip_plan_suggestion: bool = False
     retained_loan_id: UUID | None = None
     # Internal: the suggestion use_suggestion resolved to for these rows.
     suggestion: dict | None = None
@@ -510,11 +511,11 @@ async def apply_groups(
                 conn, user_id=user_id, plan_id=g.money_plan_id, transactions=allocatable,
                 category_id=category_id,
             )
+        link_kind = (
+            split_link_kind(members[0], category=category, loan_role=g.loan_role, refund=g.refund)
+            if category is not None else kind
+        )
         if g.money_plan_entry_id is not None:
-            link_kind = (
-                split_link_kind(members[0], category=category, loan_role=g.loan_role, refund=g.refund)
-                if category is not None else kind
-            )
             await validate_plan_entry_link(
                 conn, user_id=user_id, entry_id=g.money_plan_entry_id,
                 transactions=allocatable, kind=link_kind, loan_id=g.loan_id,
@@ -531,12 +532,23 @@ async def apply_groups(
                                    handled_as=HANDLED_AS_FOR_KIND[kind])
         if allocatable:
             amounts = [float(r["amount"]) - float(r["allocated"]) for r in allocatable]
+            suggested_entries = None
+            if (
+                statement_import is not None and category_id is not None and not g.skip_plan_suggestion
+                and not (g.money_plan_entry_id or g.money_plan_id)
+            ):
+                matches = await suggest_upload_plan_entries(
+                    conn, user_id=user_id, transactions=allocatable, kind=link_kind,
+                    category_id=category_id, loan_id=g.loan_id,
+                )
+                suggested_entries = [matches.get(row["id"]) for row in allocatable]
             await insert_applied_allocations(
                 conn, apply_id=apply_id, transaction_ids=[r["id"] for r in allocatable], category_id=category_id,
                 amounts=amounts, currencies=[r["currency"] for r in allocatable], transfer_reason_id=reason_id,
                 source_account_id=other["account_id"], source_description=other["description"],
                 **({"source_sub_ledger_id": g.other_sub_ledger_id} if g.other_sub_ledger_id else {}),
-                note=g.note, **({"loan_id": g.loan_id, "loan_role": g.loan_role} if g.loan_id else {}),
+                note=g.note, **({"money_plan_entry_ids": suggested_entries} if suggested_entries is not None else {}),
+                **({"loan_id": g.loan_id, "loan_role": g.loan_role} if g.loan_id else {}),
                 **({"money_plan_entry_id": g.money_plan_entry_id} if g.money_plan_entry_id else {}),
                 **({"money_plan_id": g.money_plan_id} if g.money_plan_id else {}),
             )

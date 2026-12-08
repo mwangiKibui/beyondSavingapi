@@ -486,33 +486,48 @@ async def _apply_loan_selection(
 
 
 async def add_money_plan_entry(pool: asyncpg.Pool, *, plan_id: UUID, user_id: UUID, **fields) -> dict | str:
+    entries = await add_money_plan_entries(pool, plan_id=plan_id, user_id=user_id, entries=[fields])
+    return entries if isinstance(entries, str) else entries[0]
+
+
+async def add_money_plan_entries(
+    pool: asyncpg.Pool, *, plan_id: UUID, user_id: UUID, entries: list[dict],
+) -> list[dict] | str:
     async with pool.acquire() as conn, conn.transaction():
         plan_status = await _locked_plan_status(conn, plan_id=plan_id, user_id=user_id)
         if plan_status is None:
             return "not_found"
         if plan_status != "draft":
             return "not_draft"
-        entry = {"entry_type": "general", **fields}
-        invalid = await _apply_loan_selection(
-            conn, user_id=user_id, plan_id=plan_id, updated=entry, changes=fields, previous={},
-        )
-        if invalid:
-            return invalid
-        invalid = await _validate_entry(conn, user_id=user_id, entry=entry, previous={})
-        if invalid:
-            return invalid
+
+        prepared = []
+        for fields in entries:
+            entry = {"entry_type": "general", **fields}
+            invalid = await _apply_loan_selection(
+                conn, user_id=user_id, plan_id=plan_id, updated=entry, changes=fields, previous={},
+            )
+            if invalid:
+                return invalid
+            invalid = await _validate_entry(conn, user_id=user_id, entry=entry, previous={})
+            if invalid:
+                return invalid
+            prepared.append(entry)
+
         columns = ", ".join(_ENTRY_FIELDS)
         parameters = ", ".join(f"${i}" for i in range(2, len(_ENTRY_FIELDS) + 2))
-        row = await conn.fetchrow(
-            f"""
-            INSERT INTO money_plan_entries (plan_id, {columns}, sort_order)
-            VALUES ($1, {parameters}, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM money_plan_entries WHERE plan_id = $1))
-            RETURNING {_ENTRY_COLUMNS}
-            """,
-            plan_id, *(entry.get(name) for name in _ENTRY_FIELDS),
-        )
+        saved = []
+        for entry in prepared:
+            row = await conn.fetchrow(
+                f"""
+                INSERT INTO money_plan_entries (plan_id, {columns}, sort_order)
+                VALUES ($1, {parameters}, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM money_plan_entries WHERE plan_id = $1))
+                RETURNING {_ENTRY_COLUMNS}
+                """,
+                plan_id, *(entry.get(name) for name in _ENTRY_FIELDS),
+            )
+            saved.append(dict(row))
         await conn.execute("UPDATE money_plans SET updated_at = clock_timestamp() WHERE id = $1", plan_id)
-        return dict(row)
+        return saved
 
 
 async def _editable_entry(conn, *, user_id: UUID, plan_id: UUID, entry_id: UUID) -> dict | Literal["not_found", "not_draft"]:

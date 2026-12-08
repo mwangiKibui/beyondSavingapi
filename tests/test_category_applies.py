@@ -50,6 +50,7 @@ def db(monkeypatch):
         "insert_apply": AsyncMock(side_effect=lambda conn, **kw: uuid4()),
         "set_rows_handled": AsyncMock(),
         "insert_applied_allocations": AsyncMock(),
+        "suggest_upload_plan_entries": AsyncMock(return_value={}),
         "get_rule_rows": AsyncMock(return_value=[]),
         "get_merchant_votes": AsyncMock(return_value=[]),
         "get_number_votes": AsyncMock(return_value=[]),

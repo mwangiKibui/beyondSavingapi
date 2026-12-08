@@ -24,6 +24,7 @@ from app.api.category_applies import (
 from app.repositories.accounts import get_account, get_accounts_by_ids
 from app.repositories.categories import get_categories_by_ids
 from app.repositories.notifications import generate_budget_alerts
+from app.services.money_plan_alerts import evaluate_plan_alerts
 from app.repositories.statement_imports import get_import_owned_by_user
 from app.repositories.sub_ledgers import get_sub_ledgers_by_ids, list_sub_ledgers
 from app.repositories.transactions import (
@@ -286,6 +287,7 @@ async def plan_entry_suggestions_endpoint(
     category_id: UUID | None = None,
     loan_id: UUID | None = None,
     amount: Decimal | None = Query(default=None, gt=0),
+    prefer_shorter_window: bool = False,
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
 ) -> dict:
@@ -301,6 +303,7 @@ async def plan_entry_suggestions_endpoint(
         items = await suggest_plan_entries(
             pool, user_id=user_id, transaction=transaction, kind=kind,
             category_id=category_id, loan_id=loan_id, amount=amount,
+            **({"prefer_shorter_window": True} if prefer_shorter_window else {}),
         )
     except HTTPException:
         raise
@@ -355,6 +358,7 @@ async def draft_plan_entry_suggestions_endpoint(
 
 
 class AllocationCreateItem(LoanLink):
+    suggest_plan_entry: bool = False
     money_plan_entry_id: UUID | None = None
     money_plan_id: UUID | None = None
     kind: Literal["borrowed", "transfer"] | None = None
@@ -415,6 +419,11 @@ async def _write_allocations(pool, user_id, ids, operation, *args):
                                          currency=currency, new_amount=amount)
     except Exception:
         logger.exception("Unexpected error generating budget alerts for user %s", user_id)
+    try:
+        await evaluate_plan_alerts(pool, user_id=user_id)
+    except Exception:
+        logger.exception("Could not evaluate Planner spending alerts for user %s", user_id)
+
     remembered = await _remember(pool, user_id=user_id, choice_by_transaction=effects.remember)
     return result, remembered
 
@@ -591,7 +600,7 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
 
         plan_entry_ids = [item.money_plan_entry_id for item in body.allocations]
         plan_ids = [item.money_plan_id for item in body.allocations]
-        for item in body.allocations:
+        for index, item in enumerate(body.allocations):
             if item.money_plan_id is not None:
                 if item.money_plan_entry_id is not None:
                     raise AllocationRejected(422, "Choose either a plan or a plan entry.")
@@ -607,6 +616,19 @@ async def _create_allocations(transaction_id, body, *, user_id, pool, effects):
                     pool, user_id=user_id, entry_id=item.money_plan_entry_id,
                     transactions=[transaction], kind=kind, loan_id=item.loan_id,
                 )
+
+            elif item.suggest_plan_entry and transaction.get("import_id") and item.category_id and not item.money_plan_id:
+                kind = split_link_kind(
+                    transaction, category=categories_by_id[item.category_id], loan_role=item.loan_role,
+                    transfer_reason_id=item.transfer_reason_id, refund=item.refund,
+                )
+                matches = await suggest_plan_entries(
+                    pool, user_id=user_id, transaction=transaction, kind=kind,
+                    category_id=item.category_id, loan_id=item.loan_id, amount=Decimal(str(item.amount)),
+                    prefer_shorter_window=True,
+                )
+                if matches:
+                    plan_entry_ids[index] = matches[0]["id"]
 
         # ab-59: the sum of what's already allocated plus this request's
         # new splits can't exceed the transaction's own amount. Applies

@@ -9,11 +9,13 @@ statement text, and only ever to the user who imported them (ab-269).
 """
 
 import hashlib
+import json
 from collections import Counter
 from datetime import datetime
 from uuid import UUID
 
 from app.services.row_kind import allocation_kind
+from app.services.plan_entry_links import split_link_kind
 from app.services.category_suggestions import _display_name, _is_open, group_key
 from app.services.merchant_keys import PERSON, RowKey, extract_key, person_display
 
@@ -23,6 +25,24 @@ SORTS = ("rows", "amount", "payee", "recent")
 REVIEW_TABS = ("decide", "decided", "sorted", "handled", "accepted")
 # ab-335: the Allocation step's cards, by row.
 CARDS = ("pending", "suggested", "approved")
+
+
+def _plan_allocations(row: dict) -> list[dict]:
+    allocations = []
+    for split in json.loads(row.get("plan_allocations") or "[]"):
+        if row["direction"] == "in" and split["category_type"] == "expense":
+            kind = "refund"
+        elif split["has_other_side"]:
+            kind = "transfer"
+        elif not (split["category_id"] or split["loan_role"] or split["transfer_reason_id"]) and not row.get("handled_as"):
+            kind = "none"
+        else:
+            kind = split_link_kind(
+                row, category={"entry_type": split["category_entry_type"]}, loan_role=split["loan_role"],
+                transfer_reason_id=split["transfer_reason_id"],
+            )
+        allocations.append({**split, "kind": kind})
+    return allocations
 
 
 def extract_row_keys(rows: list[dict], *, secret: str) -> dict[UUID, RowKey]:
@@ -242,6 +262,7 @@ def build_groups(
             "rows": [
                 {
                     "transaction_id": r["id"],
+                    "plan_allocations": _plan_allocations(r),
                     "txn_date": r["txn_date"],
                     "amount": float(r["amount"]),
                     "currency": r["currency"],

@@ -175,6 +175,7 @@ async def insert_applied_allocations(
     loan_id: UUID | None = None, loan_role: str | None = None,
     money_plan_entry_id: UUID | None = None,
     money_plan_id: UUID | None = None,
+    money_plan_entry_ids: list[UUID | None] | None = None,
 ) -> None:
     """One allocation per row for its whole remaining amount, tagged with
     the apply so undo removes exactly these. A transfer (ab-285) carries
@@ -185,8 +186,8 @@ async def insert_applied_allocations(
         INSERT INTO allocations
             (transaction_id, category_id, transfer_reason_id, source_account_id, source_description,
              original_amount, original_currency, amount, currency, apply_id, note, loan_id, loan_role, source_sub_ledger_id, money_plan_entry_id, money_plan_id)
-        SELECT transaction_id, $2, $6, $7, $8, amount, currency, amount, currency, $1, $9, $10, $11, $12, $13, $14
-        FROM UNNEST($3::uuid[], $4::numeric[], $5::text[]) AS t(transaction_id, amount, currency)
+        SELECT transaction_id, $2, $6, $7, $8, amount, currency, amount, currency, $1, $9, $10, $11, $12, plan_entry_id, $13
+        FROM UNNEST($3::uuid[], $4::numeric[], $5::text[], $14::uuid[]) AS t(transaction_id, amount, currency, plan_entry_id)
         """,
         apply_id,
         category_id,
@@ -196,7 +197,8 @@ async def insert_applied_allocations(
         transfer_reason_id,
         source_account_id,
         source_description,
-        note, loan_id, loan_role, source_sub_ledger_id, money_plan_entry_id, money_plan_id,
+        note, loan_id, loan_role, source_sub_ledger_id, money_plan_id,
+        money_plan_entry_ids if money_plan_entry_ids is not None else [money_plan_entry_id] * len(transaction_ids),
     )
 
 
