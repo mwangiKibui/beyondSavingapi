@@ -76,7 +76,10 @@ async def get_auth_context(
         try:
             if impersonated_by is None:
                 session = await get_cookie_session_user(pool, user_id)
-                if session is None or session["session_version"] != version:
+                if (
+                    session is None or session["session_version"] != version
+                    or (payload.get("method") == "google" and session["role"] != "user")
+                ):
                     raise unauthorized
                 verification_blocked = session["verification_blocked"]
             else:
