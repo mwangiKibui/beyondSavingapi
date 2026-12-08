@@ -225,7 +225,7 @@ def test_explicit_link_consumes_grant_and_is_bound_to_the_password_session(flow,
     session, _, _ = encode_session(user_id, 2)
     client.cookies.set("bs_session", session)
     pool.fetchrow.return_value = {"session_version": 2, "verification_blocked": False}
-    link = AsyncMock()
+    link = AsyncMock(return_value=None)
     monkeypatch.setattr("app.api.google_auth.connect_identity", link)
     grant = google_oauth.random_key()
     redis.data[f"auth:google:link_grant:{grant}"] = json.dumps({
@@ -237,7 +237,7 @@ def test_explicit_link_consumes_grant_and_is_bound_to_the_password_session(flow,
 
     response = _callback(client, auth)
 
-    assert response.headers["location"].endswith("/settings")
+    assert response.headers["location"].endswith("/settings?google=connected")
     assert client.cookies["bs_session"] == session
     assert link.await_args.args[1:3] == (user_id, 2)
 

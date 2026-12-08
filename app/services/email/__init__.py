@@ -18,3 +18,13 @@ def send_verification_email(settings: Settings, recipient: str, verification_lin
         "The link expires in 24 hours. If you did not create a Centrail account, you can ignore this email.",
         stream=settings.email_account_stream or None,
     )
+
+
+
+def send_google_connection_email(settings: Settings, recipient: str, action: str) -> None:
+    send_email(
+        settings, recipient, f"Google was {action} {'to' if action == 'connected' else 'from'} your Centrail account",
+        f"Google sign-in was {action} on your Centrail account. "
+        "If you did not make this change, reset your Centrail password and contact support.",
+        stream=settings.email_account_stream or None,
+    )

@@ -224,16 +224,17 @@ client. It must use the browser-facing UI origin and the
 `/api/backend/auth/google/callback` path. For the default local UI, use
 `http://localhost:3000/api/backend/auth/google/callback`. Logging in through
 the UI origin keeps the OAuth and session cookies on the same host.
-Production uses HTTPS and requires migrations 072 and 073.
+Production uses HTTPS and requires migrations through 075.
 
 With the API and the UI proxy running, open
 `http://localhost:3000/api/backend/auth/google/start`. A linked regular
 account lands on the dashboard. A matching password account is redirected to
-`/connect-google` and a new account to `/signup/google`. Those screens,
-pending ticket redemption and the Settings password prompt are separate
-tickets. The Settings endpoint should issue `create_link_grant` only after
-checking the current password. Pending flows expire after 10 minutes. Google
-access and refresh tokens are not stored.
+`/connect-google` and a new account to `/signup/google`. The browser screens redeem the pending
+ticket and use the regular Centrail password and legal documents. Settings checks the current password
+before allowing connection or disconnection. Pending flows expire after
+10 minutes. Disconnecting Google invalidates existing sessions on other
+devices and retains password access. Google access and refresh tokens are not
+stored.
 
 The automated tests use a local signing key and a mocked Google token endpoint.
 They do not require Google credentials.

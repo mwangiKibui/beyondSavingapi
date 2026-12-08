@@ -106,6 +106,12 @@ async def store_once(namespace: str, key: str, payload: str) -> None:
         raise OAuthFailure("redis_key_conflict")
 
 
+async def read_pending_ticket(key: str) -> str | None:
+    if not _OPAQUE_KEY.fullmatch(key):
+        return None
+    return await get_redis().get(f"auth:google:pending:{key}")
+
+
 async def consume_once(namespace: str, key: str) -> str | None:
     if not _OPAQUE_KEY.fullmatch(key):
         return None
