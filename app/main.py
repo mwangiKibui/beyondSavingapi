@@ -2,7 +2,8 @@ import logging
 from contextlib import asynccontextmanager
 
 import asyncpg
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
@@ -38,6 +39,7 @@ from app.api import (
 from app.core.config import get_settings
 from app.core.log_redaction import install_search_redaction
 from app.core.redis import get_redis
+from app.core.security import EmailVerificationRequired
 from app.core.storage import ensure_bucket, get_storage_client
 from app.services.statement_profiles import ensure_builtin_profiles
 
@@ -75,6 +77,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="beyondSaving API", lifespan=lifespan)
+
+
+@app.exception_handler(EmailVerificationRequired)
+async def email_verification_required(_request: Request, error: EmailVerificationRequired) -> JSONResponse:
+    return JSONResponse(status_code=error.status_code, content={"code": "email_unverified", "detail": error.detail})
+
 
 _cors_origins = [origin.strip() for origin in get_settings().cors_origins.split(",") if origin.strip()]
 if any("*" in origin for origin in _cors_origins):

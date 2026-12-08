@@ -199,3 +199,18 @@ reverse proxy. During development and tests, set `AUTH_ALLOW_BEARER=true`
 for transitional Bearer clients. Production always uses cookies.
 
 Existing browser sessions sign in again once following the cutover.
+
+
+### Account email verification
+
+The local Compose stack sends password reset and confirmation emails to
+Mailpit at http://localhost:8025. Set `FRONTEND_URL` to the UI URL before
+testing links. Set `EMAIL_FROM_ACCOUNT` for account messages and optionally
+`EMAIL_ACCOUNT_STREAM` for Postmark message stream routing. Production
+SMTP is supplied through environment variables.
+
+New email sign-ups and changes to an account email have a seven-day
+verification grace period. Migration 072 gives existing users 14 days from
+when it ran. Check that account email delivery works before rolling out this
+API, especially for existing users whose migration grace period has elapsed.
+Confirmation links expire after 24 hours and can only be used once.

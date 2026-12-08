@@ -11,11 +11,23 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.sessions import CSRF_COOKIE, SAFE_METHODS, SESSION_COOKIE, bearer_allowed, decode_session
-from app.repositories.users import get_user_by_id
+from app.repositories.users import get_cookie_session_user, get_user_by_id
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
 logger = logging.getLogger(__name__)
+
+_VERIFICATION_RECOVERY_ROUTES = {
+    ("GET", "/users/me"),
+    ("POST", "/auth/logout"),
+    ("POST", "/auth/logout-all"),
+    ("POST", "/auth/verify-email/resend"),
+}
+
+
+class EmailVerificationRequired(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(status_code=403, detail="Confirm your email address to continue")
 
 
 class AuthContext(NamedTuple):
@@ -57,14 +69,16 @@ async def get_auth_context(
         or (impersonated_by is None) != (imp_session_id is None)
     ):
         raise unauthorized
+    verification_blocked = False
     if version is not None:
         if pool is None:
             raise HTTPException(status_code=503, detail=GENERIC_ERROR_MESSAGE)
         try:
             if impersonated_by is None:
-                current_version = await pool.fetchval("SELECT session_version FROM users WHERE id = $1", user_id)
-                if current_version is None or current_version != version:
+                session = await get_cookie_session_user(pool, user_id)
+                if session is None or session["session_version"] != version:
                     raise unauthorized
+                verification_blocked = session["verification_blocked"]
             else:
                 session = await pool.fetchrow(
                     """
@@ -99,6 +113,9 @@ async def get_auth_context(
             and secrets.compare_digest(csrf_header.encode(), payload["csrf"].encode())
         ):
             raise HTTPException(status_code=403, detail="Invalid CSRF token")
+
+    if verification_blocked and (request.method, request.url.path) not in _VERIFICATION_RECOVERY_ROUTES:
+        raise EmailVerificationRequired()
 
     return AuthContext(user_id, impersonated_by, imp_session_id, read_only)
 

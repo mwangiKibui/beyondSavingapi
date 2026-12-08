@@ -47,7 +47,7 @@ def test_login_sets_cookies_without_returning_a_token(session_client, monkeypatc
         monkeypatch.setattr(f"app.api.auth.{name}", AsyncMock())
     monkeypatch.setattr("app.api.auth.get_user_by_email", AsyncMock(return_value=user))
     monkeypatch.setattr("app.api.users.get_user_by_id", AsyncMock(return_value=user))
-    pool.fetchval.return_value = 1
+    pool.fetchrow.return_value = {"session_version": 1, "verification_blocked": False}
 
     response = client.post("/auth/login", json={"email": user["email"], "password": "Password123"})
 
@@ -61,7 +61,7 @@ def test_login_sets_cookies_without_returning_a_token(session_client, monkeypatc
 
 def test_cookie_writes_require_the_header_and_cookie_to_match_the_session(session_client):
     client, pool = session_client
-    pool.fetchval.return_value = 1
+    pool.fetchrow.return_value = {"session_version": 1, "verification_blocked": False}
     headers = _session(client, uuid4())
 
     assert client.post("/auth/logout").status_code == 403
@@ -78,7 +78,7 @@ def test_cookie_writes_require_the_header_and_cookie_to_match_the_session(sessio
 def test_logout_all_bumps_version_and_old_cookie_is_rejected(session_client):
     client, pool = session_client
     user_id = uuid4()
-    pool.fetchval.return_value = 1
+    pool.fetchrow.return_value = {"session_version": 1, "verification_blocked": False}
     headers = _session(client, user_id)
     saved_token = client.cookies["bs_session"]
 
@@ -88,7 +88,7 @@ def test_logout_all_bumps_version_and_old_cookie_is_rejected(session_client):
     assert pool.execute.await_args.args[1] == user_id
 
     client.cookies.set("bs_session", saved_token)
-    pool.fetchval.return_value = 2
+    pool.fetchrow.return_value = {"session_version": 2, "verification_blocked": False}
     assert client.get("/users/me").status_code == 401
 
 
@@ -111,10 +111,12 @@ def test_impersonation_cookie_is_read_only_and_exit_restores_admin(session_clien
     monkeypatch.setattr("app.api.admin.create_impersonation_session", AsyncMock(return_value=audit_id))
     end_audit = AsyncMock()
     monkeypatch.setattr("app.api.admin.end_impersonation_session", end_audit)
-    pool.fetchval.return_value = 1
-    pool.fetchrow.return_value = {
-        "session_version": 1, "target_role": "user", "admin_version": 1, "admin_role": "admin",
-    }
+    async def session_state(sql, *args):
+        if "impersonation_audit_log" in sql:
+            return {"session_version": 1, "target_role": "user", "admin_version": 1, "admin_role": "admin"}
+        return {"session_version": 1, "verification_blocked": False}
+
+    pool.fetchrow.side_effect = session_state
     headers = _session(client, admin["id"])
 
     response = client.post(f'/admin/users/{target["id"]}/impersonate', headers=headers)

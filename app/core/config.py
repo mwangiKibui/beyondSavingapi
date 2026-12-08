@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     smtp_username: str = ""
     smtp_password: str = ""
     smtp_from: str = "no-reply@example.com"
+    email_from_account: str = ""
+    email_from_alerts: str = ""
+    email_account_stream: str = ""
     # Comma-separated list of origins allowed to call this API from a browser.
     cors_origins: str = "http://localhost:3000"
     # ab-314: DigitalOcean Serverless Inference for the AI layout proposer.
