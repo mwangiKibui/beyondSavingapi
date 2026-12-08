@@ -4,7 +4,7 @@ from uuid import UUID
 
 import asyncpg
 
-from app.services.money_plan_status import NAIROBI_TODAY, plan_start_day, plan_status
+from app.services.money_plan_status import NAIROBI_TODAY, plan_end_day, plan_start_day, plan_status
 from app.services.row_kind import ALLOCATION_KIND_SQL, CASH_SUB_LEDGER_SQL, DEBT_ACCOUNT_TYPES_SQL
 
 logger = logging.getLogger(__name__)
@@ -19,8 +19,8 @@ async def evaluate_plan_alerts(pool: asyncpg.Pool, *, user_id: UUID | None = Non
 
 
 async def _evaluate_plan_alerts(conn: asyncpg.Connection, *, user_id: UUID | None) -> None:
-    # A sweep groups newly reached levels into one inbox item per plan. The
-    # level update and inbox insert commit together, including on worker retries.
+    # Threshold and pace notices are grouped by plan. Both record their sent
+    # state in the same transaction as the inbox insert.
     await conn.execute(f"""
         WITH current_day AS (
             SELECT {NAIROBI_TODAY} AS today
@@ -32,7 +32,7 @@ async def _evaluate_plan_alerts(conn: asyncpg.Connection, *, user_id: UUID | Non
                        p.alert_templates ->> 'app', '100', p.alert_templates ->> 'app', '101', p.alert_templates ->> 'app'
                    ) END AS app_templates,
                    LEAST({plan_start_day("p.")}, (p.started_at AT TIME ZONE 'Africa/Nairobi')::date) AS first_day,
-                   d.today
+                   {plan_end_day("p.")} AS last_day, d.today
             FROM money_plans p JOIN users u ON u.id = p.user_id CROSS JOIN current_day d
             WHERE {plan_status("p.")} = 'active' AND cardinality(p.alert_category_ids) > 0
               AND ($1::uuid IS NULL OR p.user_id = $1)
@@ -59,7 +59,8 @@ async def _evaluate_plan_alerts(conn: asyncpg.Connection, *, user_id: UUID | Non
             GROUP BY p.id, a.category_id
         ), observed AS (
             SELECT p.id, p.user_id, COALESCE(p.name, 'your plan') AS plan_name, p.currency,
-                   l.category_id::text AS scope_key, c.name AS label, chosen.template,
+                   l.category_id, l.category_id::text AS scope_key, c.name AS label, chosen.template,
+                   p.first_day, p.last_day, p.today,
                    l.cap, COALESCE(a.spent, 0) AS spent, chosen.level,
                    previous.level AS previous_level, COALESCE(previous.over_cap, false) AS was_over_cap
             FROM active p JOIN planned l ON l.id = p.id
@@ -97,6 +98,23 @@ async def _evaluate_plan_alerts(conn: asyncpg.Connection, *, user_id: UUID | Non
             FROM recorded r JOIN observed c ON c.id = r.plan_id AND c.scope_key = r.scope_key
             WHERE c.was_over_cap AND c.spent <= c.cap OR c.level > COALESCE(c.previous_level, 0)
         )
+        , pace_projection AS (
+            SELECT o.*,
+                   div(cap * (today - first_day + 1), NULLIF(spent, 0)) +
+                   (mod(cap * (today - first_day + 1), NULLIF(spent, 0)) > 0)::integer AS days_to_cap
+            FROM observed o
+            WHERE today > first_day AND today < last_day
+              AND spent > 0 AND spent < cap AND level IS NULL AND previous_level IS NULL
+        ), pace_candidates AS (
+            SELECT p.*, first_day + LEAST(days_to_cap, last_day - first_day + 1)::integer - 1 AS projected_day
+            FROM pace_projection p
+            WHERE days_to_cap < last_day - first_day + 1
+        ), recorded_pace AS (
+            INSERT INTO money_plan_pace_alerts (plan_id, category_id)
+            SELECT id, category_id FROM pace_candidates ORDER BY id, category_id
+            ON CONFLICT DO NOTHING
+            RETURNING plan_id, category_id
+        )
         INSERT INTO notifications (user_id, money_plan_id, type, state, title, body)
         SELECT user_id, id, 'money_plan_alert',
                CASE MAX(reached) FILTER (WHERE NOT was_over_cap OR spent > cap)
@@ -105,6 +123,18 @@ async def _evaluate_plan_alerts(conn: asyncpg.Connection, *, user_id: UUID | Non
                'Spending update for ' || plan_name,
                string_agg(message, E'\n\n' ORDER BY label)
         FROM messages GROUP BY user_id, id, plan_name
+
+        UNION ALL
+
+        SELECT p.user_id, p.id, 'money_plan_alert', NULL,
+               'Spending pace for ' || p.plan_name,
+               string_agg(
+                   p.label || ' could reach its spending limit by ' || to_char(p.projected_day, 'FMDD Mon YYYY') ||
+                   ' at the current pace. The plan ends on ' || to_char(p.last_day, 'FMDD Mon YYYY') || '.',
+                   E'\n\n' ORDER BY p.label
+               )
+        FROM recorded_pace r JOIN pace_candidates p ON p.id = r.plan_id AND p.category_id = r.category_id
+        GROUP BY p.user_id, p.id, p.plan_name
     """, user_id)
 
 
