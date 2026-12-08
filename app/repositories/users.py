@@ -50,7 +50,7 @@ async def create_user(
 
 async def get_user_by_email(pool: asyncpg.Pool, email: str) -> dict | None:
     row = await pool.fetchrow(
-        "SELECT id, email, password_hash FROM users WHERE email = $1",
+        "SELECT id, email, password_hash FROM users WHERE lower(email) = lower($1)",
         email,
     )
     return dict(row) if row else None
