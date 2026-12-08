@@ -43,6 +43,7 @@ from app.services.category_suggestions import (
     plan_key_growth,
 )
 from app.services.directory_cache import get_directory
+from app.services.loan_allocations import owned_loans, validate_category, validate_link
 from app.services.suggestion_learning import ConfirmedRow, plan_learning
 
 
@@ -53,6 +54,7 @@ class ConfirmItem:
     new_category_name: str | None = None
     label: str | None = None
     user_entered_paybill: str | None = None
+    loan_id: UUID | None = None
 
 
 @dataclass
@@ -136,13 +138,21 @@ async def confirm_import(
             ]["id"]
 
     plan = plan_bulk_allocation(category_by_transaction, transactions_by_id=rows_by_id, categories_by_id=by_id)
+    loans = await owned_loans(conn, user_id, {item.loan_id for item in items if item.loan_id is not None})
+    for transaction_id, item in item_by_id.items():
+        if item.loan_id is not None:
+            validate_link(loans[item.loan_id], "repayment", rows_by_id[transaction_id])
+            validate_category("repayment", by_id[category_by_transaction[transaction_id]])
     if plan.transaction_ids:
+        loan_ids = [item_by_id[tid].loan_id for tid in plan.transaction_ids]
         await insert_bulk_allocations(
             conn,
             transaction_ids=plan.transaction_ids,
             category_ids=plan.category_ids,
             amounts=plan.amounts,
             currencies=plan.currencies,
+            **({"loan_ids": loan_ids, "loan_roles": ["repayment" if lid else None for lid in loan_ids]}
+               if any(loan_ids) else {}),
         )
 
     # Names: record what this statement printed for each business number,
@@ -172,6 +182,7 @@ async def confirm_import(
             category_name=category["name"],
             label=item.label,
             user_entered_paybill=item.user_entered_paybill,
+            loan_id=item.loan_id,
         ))
     learning = plan_learning(confirmed, directory)
     await upsert_rules(conn, user_id=user_id, rules=learning.rules)

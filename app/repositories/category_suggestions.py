@@ -159,7 +159,7 @@ async def get_user_rules(pool: asyncpg.Pool, *, user_id: UUID, pairs: list[tuple
     rows = await pool.fetch(
         """
         SELECT r.key_kind, r.key_value, r.provider, r.account_hash, r.direction, r.category_id,
-               r.transfer_reason_id, r.label, r.user_entered_paybill, r.times_used, r.avg_amount,
+               r.transfer_reason_id, r.label, r.user_entered_paybill, r.times_used, r.avg_amount, r.loan_id,
                dest.id AS other_account_id, dest.nickname AS other_account_name,
                CASE WHEN dest.id IS NOT NULL THEN sl.id END AS other_sub_ledger_id
         FROM user_category_rules r
@@ -173,6 +173,21 @@ async def get_user_rules(pool: asyncpg.Pool, *, user_id: UUID, pairs: list[tuple
         user_id,
         [kind for kind, _ in pairs],
         [value for _, value in pairs],
+    )
+    return [dict(row) for row in rows]
+
+
+async def get_active_import_loans(pool: asyncpg.Pool, *, user_id: UUID) -> list[dict]:
+    rows = await pool.fetch(
+        """
+        SELECT l.id, l.kind, l.currency, l.linked_account_id, l.linked_sub_ledger_id,
+               l.instalment, l.repayment_frequency, l.total_to_repay, l.opening_balance, l.amount,
+               COALESCE(i.name, l.lender_other) AS lender,
+               COALESCE(l.name, i.name, l.lender_other) AS display_name
+        FROM loans l LEFT JOIN institutions i ON i.id = l.institution_id
+        WHERE l.user_id = $1 AND l.status = 'active'
+        """,
+        user_id,
     )
     return [dict(row) for row in rows]
 
@@ -283,9 +298,10 @@ async def upsert_rules(conn: asyncpg.Connection, *, user_id: UUID, rules: list[d
         """
         INSERT INTO user_category_rules AS r
             (user_id, key_kind, key_value, provider, account_hash, direction, category_id,
-             times_used, avg_amount, last_used_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::int, round($9::numeric / $8::int, 2), now())
+             times_used, avg_amount, last_used_at, loan_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::int, round($9::numeric / $8::int, 2), now(), $10)
         ON CONFLICT ON CONSTRAINT user_category_rules_one_row_per_category DO UPDATE SET
+            loan_id = CASE WHEN $11::boolean THEN EXCLUDED.loan_id ELSE r.loan_id END,
             times_used = r.times_used + EXCLUDED.times_used,
             avg_amount = round(
                 (COALESCE(r.avg_amount, EXCLUDED.avg_amount) * r.times_used + $9::numeric)
@@ -295,7 +311,7 @@ async def upsert_rules(conn: asyncpg.Connection, *, user_id: UUID, rules: list[d
         """,
         [
             (user_id, r["key_kind"], r["key_value"], r["provider"], r["account_hash"], r["direction"],
-             r["category_id"], r["times"], r["total"])
+             r["category_id"], r["times"], r["total"], r.get("loan_id"), "loan_id" in r)
             for r in rules
         ],
     )
@@ -462,11 +478,12 @@ async def set_preferred_rules(pool: asyncpg.Pool, *, user_id: UUID, preferences:
         )
         INSERT INTO user_category_rules AS r
             (user_id, key_kind, key_value, provider, account_hash, direction, category_id, transfer_reason_id,
-             source_account_id, source_sub_ledger_id, times_used, avg_amount, last_used_at)
-        SELECT $1, $2, $3, $4, $5, $6, $7, $9, $10, $11, others.top + 1, round($8::numeric, 2), now() FROM others
+             source_account_id, source_sub_ledger_id, times_used, avg_amount, last_used_at, loan_id)
+        SELECT $1, $2, $3, $4, $5, $6, $7, $9, $10, $11, others.top + 1, round($8::numeric, 2), now(), $12 FROM others
         ON CONFLICT ON CONSTRAINT user_category_rules_one_row_per_category DO UPDATE SET
             source_account_id = EXCLUDED.source_account_id,
             source_sub_ledger_id = EXCLUDED.source_sub_ledger_id,
+            loan_id = CASE WHEN $13::boolean THEN EXCLUDED.loan_id ELSE r.loan_id END,
             times_used = GREATEST(r.times_used + 1,
                                   (SELECT top FROM others) + 1),
             avg_amount = round((COALESCE(r.avg_amount, $8::numeric) * r.times_used + $8::numeric)
@@ -477,7 +494,7 @@ async def set_preferred_rules(pool: asyncpg.Pool, *, user_id: UUID, preferences:
         [
             (user_id, p["key_kind"], p["key_value"], p["provider"], p["account_hash"], p["direction"],
              p.get("category_id"), p["amount"], p.get("transfer_reason_id"),
-             p.get("source_account_id"), p.get("source_sub_ledger_id"))
+             p.get("source_account_id"), p.get("source_sub_ledger_id"), p.get("loan_id"), "loan_id" in p)
             for p in preferences
         ],
     )
@@ -494,11 +511,12 @@ async def learn_rules(pool: asyncpg.Pool, *, user_id: UUID, preferences: list[di
         """
         INSERT INTO user_category_rules AS r
             (user_id, key_kind, key_value, provider, account_hash, direction, category_id, transfer_reason_id,
-             source_account_id, source_sub_ledger_id, times_used, avg_amount, last_used_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $9, $10, $11, 1, round($8::numeric, 2), now())
+             source_account_id, source_sub_ledger_id, times_used, avg_amount, last_used_at, loan_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $9, $10, $11, 1, round($8::numeric, 2), now(), $12)
         ON CONFLICT ON CONSTRAINT user_category_rules_one_row_per_category DO UPDATE SET
             source_account_id = EXCLUDED.source_account_id,
             source_sub_ledger_id = EXCLUDED.source_sub_ledger_id,
+            loan_id = CASE WHEN $13::boolean THEN EXCLUDED.loan_id ELSE r.loan_id END,
             times_used = r.times_used + 1,
             avg_amount = round((COALESCE(r.avg_amount, $8::numeric) * r.times_used + $8::numeric)
                                / (r.times_used + 1), 2),
@@ -508,7 +526,7 @@ async def learn_rules(pool: asyncpg.Pool, *, user_id: UUID, preferences: list[di
         [
             (user_id, p["key_kind"], p["key_value"], p["provider"], p["account_hash"], p["direction"],
              p.get("category_id"), p["amount"], p.get("transfer_reason_id"),
-             p.get("source_account_id"), p.get("source_sub_ledger_id"))
+             p.get("source_account_id"), p.get("source_sub_ledger_id"), p.get("loan_id"), "loan_id" in p)
             for p in preferences
         ],
     )

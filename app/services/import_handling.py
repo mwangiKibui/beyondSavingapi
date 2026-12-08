@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 
 import asyncpg
 
-from app.repositories.category_suggestions import create_categories, get_import_rows
+from app.repositories.category_suggestions import create_categories, get_import_rows, set_preferred_rules
 from app.repositories.row_handling import (
     delete_allocations,
     dismiss_handling,
@@ -43,6 +43,8 @@ from app.repositories.row_handling import (
 from app.services.allocations import CATEGORY_TYPE_FOR_DIRECTION, AllocationRejected
 from app.services.loan_allocations import LoanRole, owned_loans, validate_category, validate_link
 from app.services.closed_periods import assert_open, closed_ids
+from app.services.category_suggestions import rule_key
+from app.services.directory_cache import get_directory
 from app.services.plan_entry_links import split_link_kind, validate_plan_entry_link
 from app.services.merchant_keys import extract_key
 from app.services.row_handling import (
@@ -409,7 +411,7 @@ async def unpair_hand_filed(
 async def change_handled_category(
     conn: asyncpg.Connection, *, transaction_id: UUID, user_id: UUID, category_id: UUID,
     loan_id: UUID | None = None, loan_role: LoanRole | None = None, change_loan: bool = False,
-    money_plan_entry_id: UUID | None = None, change_plan_entry: bool = False,
+    money_plan_entry_id: UUID | None = None, change_plan_entry: bool = False, secret: str = "",
 ) -> dict:
     """Files a handled charge or loan row under another of the user's
     categories. The row stays handled."""
@@ -456,6 +458,18 @@ async def change_handled_category(
             **({"money_plan_entry_id": money_plan_entry_id} if money_plan_entry_id else {}),
         }],
     )
+    if change_loan and loan_role == "repayment" and loan_id:
+        directory = await get_directory(conn)
+        key = extract_key(provider=row["provider"], description=row["description"], direction=row["direction"],
+                          secret=secret)
+        if identity := rule_key(key, directory):
+            kind, value, provider = identity
+            await set_preferred_rules(conn, user_id=user_id, preferences=[{
+                "key_kind": kind, "key_value": value, "provider": provider, "account_hash": key.account_hash,
+                "direction": row["direction"], "category_id": category_id, "amount": row["amount"], "loan_id": loan_id,
+            }])
+    if change_loan:
+        await conn.execute("UPDATE transactions SET handling_accepted_at = now() WHERE id = $1", row["id"])
     return {
         "transaction_id": row["id"], "category_id": category["id"], "category_name": category["name"],
         "money_plan_entry_id": money_plan_entry_id,

@@ -1425,12 +1425,13 @@ async def change_handled_category_endpoint(
     pool: asyncpg.Pool | None = Depends(get_pool),
 ) -> dict:
     """Files a handled charge (or loan row) under another of the user's
-    categories. Nothing is learned from it."""
+    categories. An explicitly linked repayment teaches the user's private rule."""
     return await _run_handling_correction(
         pool,
         lambda conn: change_handled_category(
             conn, transaction_id=transaction_id, user_id=user_id, category_id=body.category_id,
-            **({"loan_id": body.loan_id, "loan_role": body.loan_role, "change_loan": True}
+            **({"loan_id": body.loan_id, "loan_role": body.loan_role, "change_loan": True,
+                 "secret": get_settings().suggestion_key_secret}
                if {"loan_id","loan_role"} & body.model_fields_set else {}),
             **({"money_plan_entry_id": body.money_plan_entry_id, "change_plan_entry": True}
                if "money_plan_entry_id" in body.model_fields_set else {}),

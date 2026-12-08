@@ -10,7 +10,7 @@ import asyncpg
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from pydantic import BaseModel, Field, computed_field, field_validator
 
-from app.api.payee_group_models import ListParams, PayeeGroup, check_page_size, list_params
+from app.api.payee_group_models import ImportLoanSuggestion, ListParams, PayeeGroup, check_page_size, list_params
 from app.core.config import get_settings
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
@@ -28,6 +28,7 @@ from app.repositories.category_suggestions import (
     get_shared_votes,
     get_user_categories,
     get_user_rules,
+    get_active_import_loans,
 )
 from app.repositories.import_progress import delete_progress, get_progress, upsert_progress
 from app.repositories.statement_imports import (
@@ -63,6 +64,7 @@ from app.services.category_suggestions import (
     shared_vote_lookups,
 )
 from app.services.directory_cache import get_directory
+from app.services.import_loan_suggestions import suggest_import_loans
 from app.services.import_confirm import ConfirmItem, confirm_import
 from app.services.import_handling import handle_import_by_id
 from app.services.import_progress import Draft, payee_keys, progress_counts
@@ -223,6 +225,7 @@ class PreviewSuggestion(BaseModel):
 
 
 class PreviewRow(BaseModel):
+    suggested_loan: ImportLoanSuggestion | None = None
     transaction_id: UUID
     txn_date: date
     amount: float
@@ -253,6 +256,7 @@ class PreviewRow(BaseModel):
 class HandledRow(BaseModel):
     """ab-281: a row handled at import without asking, and why."""
 
+    suggested_loan: ImportLoanSuggestion | None = None
     transaction_id: UUID
     txn_date: date
     amount: float
@@ -521,6 +525,7 @@ async def _load_preview(pool: asyncpg.Pool, *, import_id: UUID, user_id: UUID) -
         keywords = await load_keyword_context(pool, user_id=user_id, rows=rows)
         reasons = await get_user_transfer_reasons(pool, user_id=user_id)
         owner = await get_owner(pool, user_id=user_id)
+        loans = await get_active_import_loans(pool, user_id=user_id) if rows else []
         ai = await load_ai_context(pool, user_id=user_id, rows=rows, keys=keys, categories=categories)
         # ab-336: an older import (or one whose lookup failed) is looked up once.
         if ai.missing:
@@ -540,6 +545,13 @@ async def _load_preview(pool: asyncpg.Pool, *, import_id: UUID, user_id: UUID) -
         rows, keys=keys, rules=rules, directory=directory, categories=categories, shared_votes=shared_votes,
         keywords=keywords, reasons=reasons, owner=owner, ai=ai,
     )
+    loan_suggestions = suggest_import_loans(
+        rows, keys=keys, rules=rules, directory=directory, categories=categories, preview=preview_rows, loans=loans,
+    )
+    for row in rows:
+        row["suggested_loan"] = loan_suggestions.get(row["id"])
+    for row in preview_rows:
+        row["suggested_loan"] = loan_suggestions.get(row["transaction_id"])
     return {
         "import": statement_import,
         "rows": rows,
@@ -797,6 +809,7 @@ def _blank_to_none(value: str | None) -> str | None:
 
 class ConfirmItemRequest(BaseModel):
     transaction_id: UUID
+    loan_id: UUID | None = None
     # Exactly one of category_id / new_category_name (checked in the
     # handler, like bulk-allocate's shape check).
     category_id: UUID | None = None
@@ -1233,7 +1246,12 @@ async def accept_handled_endpoint(
             handled = [i for i in handled if i in wanted]
         if handled:
             await assert_open(pool, handled)
-        accepted = await accept_handled_rows(pool, transaction_ids=handled) if handled else 0
+        handled_ids = set(handled)
+        presets = {r["id"]: r["suggested_loan"] for r in loaded["rows"]
+                   if r.get("suggested_loan") and r["id"] in handled_ids}
+        accepted = await accept_handled_rows(
+            pool, transaction_ids=handled, **({"loan_presets": presets, "user_id": user_id} if presets else {}),
+        ) if handled else 0
     except PeriodClosed as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
     except HTTPException:

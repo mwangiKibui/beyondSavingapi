@@ -477,6 +477,7 @@ def build_handled_rows(rows: list[dict], *, categories: list[dict]) -> list[dict
             "direction": row["direction"],
             "description": row["description"],
             "handled_as": row["handled_as"],
+            "suggested_loan": row.get("suggested_loan"),
             "reason": row["handled_reason"],
             "category_name": names.get(row.get("category_id")),
             "paired_transaction_id": row.get("paired_transaction_id"),
