@@ -87,11 +87,25 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
             assert detail["alert_category_ids"] == [category]
             assert set(detail["alert_level_templates"]) == {"app"}
             assert detail["alert_level_templates"]["app"]["100"] == "Reached {category}: {spent} of {cap}"
+            wider = await pool.fetchval("""
+                INSERT INTO money_plans(user_id,name,period,starts_at,ends_at,alert_category_ids,alert_level_templates)
+                VALUES($1, 'Wider plan', 'custom', now() - interval '8 days', now() + interval '8 days',
+                       ARRAY[$2::uuid], '{"app":{"80":"Monthly cap is {cap}"}}') RETURNING id
+            """, user, category)
+            await pool.execute("""
+                INSERT INTO money_plan_entries(plan_id,kind,label,amount,category_id)
+                VALUES ($1,'expense','Groceries',1250,$2)
+            """, wider, category)
             await spend(250)
             await evaluate_plan_alerts(pool)
             alerts = await notifications()
             assert [alert["state"] for alert in alerts] == ["near", "at"]
             assert alerts[-1]["body"] == "Reached Groceries: KES 1,000.00 of KES 1,000.00"
+            wider_alert = await pool.fetchrow(
+                "SELECT state, body FROM notifications WHERE money_plan_id=$1", wider,
+            )
+            assert wider_alert["state"] == "near"
+            assert wider_alert["body"] == "Monthly cap is KES 1,250.00"
             await spend(25)
             await evaluate_plan_alerts(pool)
             await evaluate_plan_alerts(pool)

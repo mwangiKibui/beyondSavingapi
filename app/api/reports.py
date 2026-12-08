@@ -214,15 +214,6 @@ def _pdf_response(pdf_bytes: bytes, *, filename: str) -> Response:
     )
 
 
-def _format_budget_plan_window(starts_at, ends_at) -> str:
-    """Formats a budget_plans row's TIMESTAMPTZ starts_at/ends_at
-    (docs/schema.sql) down to a single "start - end" calendar-date
-    string for the Budget Plans export's one combined window column -
-    the export is a calendar-date-level report, same as every other
-    /reports export, so the stored time-of-day isn't shown."""
-    return f"{starts_at.date().isoformat()} - {ends_at.date().isoformat()}"
-
-
 @router.get("", response_model=ReportResponse)
 async def get_report_endpoint(
     user_id: UUID = Depends(get_current_user_id),
@@ -494,7 +485,48 @@ async def export_account_summary_pdf_endpoint(
     return _pdf_response(pdf_bytes, filename="account-summary.pdf")
 
 
-# --- Budget Plans export (ab-152) ----------------------------------------
+# --- Budget Plans Summary -----------------------------------------------
+
+_BUDGET_PLAN_COLUMNS = ["Window", "Planned Money In", "Planned Money Out", "Actual Money In", "Actual Money Out"]
+
+
+class BudgetPlanSummaryRow(BaseModel):
+    id: UUID
+    first_day: date
+    last_day: date
+    currency: str
+    planned_money_in: Decimal
+    planned_money_out: Decimal
+    actual_money_in: Decimal
+    actual_money_out: Decimal
+
+
+@router.get("/budget-plans", response_model=list[BudgetPlanSummaryRow])
+async def get_budget_plans_summary_endpoint(
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+    from_date: date | None = Query(default=None, alias="from"),
+    to_date: date | None = Query(default=None, alias="to"),
+) -> list[dict]:
+    _require_pool(pool)
+    try:
+        return await get_budget_plans_report(pool, user_id=user_id, from_date=from_date, to_date=to_date)
+    except Exception:
+        logger.exception("Unexpected error reading budget plans summary for user %s", user_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+
+
+def _budget_plans_export_rows(plans: list[dict]) -> list[list[str]]:
+    return [
+        [
+            f"{plan['first_day']} - {plan['last_day']}",
+            str(plan["planned_money_in"]),
+            str(plan["planned_money_out"]),
+            str(plan["actual_money_in"]),
+            str(plan["actual_money_out"]),
+        ]
+        for plan in plans
+    ]
 
 
 @router.get("/budget-plans/export.csv")
@@ -517,22 +549,7 @@ async def export_budget_plans_csv_endpoint(
             detail=GENERIC_ERROR_MESSAGE,
         ) from None
 
-    rows = [
-        [
-            plan["name"] or "—",
-            _format_budget_plan_window(plan["starts_at"], plan["ends_at"]),
-            plan["total_cap"] if plan["total_cap"] is not None else "—",
-            plan["money_in"],
-            plan["money_out"],
-            plan.get("saving", 0),
-        ]
-        for plan in plans
-    ]
-    return _csv_response(
-        ["Plan Name", "Window (start - end)", "Total Cap", "Money In", "Money Out", "Saved"],
-        rows,
-        filename="budget-plans.csv",
-    )
+    return _csv_response(_BUDGET_PLAN_COLUMNS, _budget_plans_export_rows(plans), filename="budget-plans.csv")
 
 
 @router.get("/budget-plans/export.pdf")
@@ -555,23 +572,9 @@ async def export_budget_plans_pdf_endpoint(
             detail=GENERIC_ERROR_MESSAGE,
         ) from None
 
-    rows = [
-        [
-            plan["name"] or "—",
-            _format_budget_plan_window(plan["starts_at"], plan["ends_at"]),
-            str(plan["total_cap"]) if plan["total_cap"] is not None else "—",
-            str(plan["money_in"]),
-            str(plan["money_out"]),
-            str(plan.get("saving", 0)),
-        ]
-        for plan in plans
-    ]
     pdf_bytes = build_simple_table_pdf(
-        "Budget Plans",
-        ["Plan Name", "Window (start - end)", "Total Cap", "Money In", "Money Out", "Saved"],
-        rows,
-        from_date=from_date,
-        to_date=to_date,
+        "Budget Plans Summary", _BUDGET_PLAN_COLUMNS, _budget_plans_export_rows(plans),
+        from_date=from_date, to_date=to_date,
     )
     return _pdf_response(pdf_bytes, filename="budget-plans.pdf")
 

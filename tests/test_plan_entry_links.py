@@ -9,13 +9,13 @@ from tests.test_loan_allocation_links import loan_client, payment  # noqa: F401
 
 
 async def plan_entry(conn, user, *, amount=5000, archived=False, days=0, currency="KES", kind="expense",
-                     entry_type="general", category=None, loan=None):
+                     entry_type="general", category=None, loan=None, duration=1):
     plan = await conn.fetchval("""
         INSERT INTO money_plans(user_id,name,period,starts_at,ends_at,status,currency)
-        VALUES($1,'Plan A','daily',(current_date+$3::integer)::timestamp AT TIME ZONE 'Africa/Nairobi',
-               (current_date+$3::integer+1)::timestamp AT TIME ZONE 'Africa/Nairobi',$2,$4)
+        VALUES($1,'Plan A','custom',(current_date+$3::integer)::timestamp AT TIME ZONE 'Africa/Nairobi',
+               (current_date+$3::integer+$5::integer)::timestamp AT TIME ZONE 'Africa/Nairobi',$2,$4)
         RETURNING id
-    """, user, "archived" if archived else "draft", days, currency)
+    """, user, "archived" if archived else "draft", days, currency, duration)
     return str(await conn.fetchval("""
         INSERT INTO money_plan_entries(plan_id,kind,entry_type,label,amount,category_id,loan_id)
         VALUES($1,$2,$3,'Test entry',$4,$5,$6) RETURNING id
@@ -30,11 +30,11 @@ async def test_suggestions_scope_owner_dates_currency_and_rank_amount(loan_clien
         VALUES($1,'Other','User','unusable') RETURNING id
     """, f"other-{uuid4()}@example.com")
     near = await plan_entry(conn, owner, amount=5100)
-    far = await plan_entry(conn, owner, amount=1000)
+    far = await plan_entry(conn, owner, amount=1000, duration=2)
     await plan_entry(conn, owner, archived=True)
     await plan_entry(conn, owner, days=-1)
-    await plan_entry(conn, owner, currency="USD")
-    await plan_entry(conn, owner, kind="income")
+    await plan_entry(conn, owner, currency="USD", duration=3)
+    await plan_entry(conn, owner, kind="income", duration=4)
     await plan_entry(conn, other)
     result = await client.get(f"/transactions/{transaction}/plan-entry-suggestions", params={"kind": "expense"})
     assert result.status_code == 200, result.text
@@ -181,3 +181,10 @@ async def test_no_allocation_can_link_to_an_open_plan(loan_client):  # noqa: F81
     assert filtered.json()["items"] == []
     rejected = await client.put(route + "/allocation", json={"category_id": str(category), "money_plan_id": plan_id})
     assert rejected.status_code == 422
+
+    relinked = await client.put(route + "/allocation", json={"kind": "none", "money_plan_id": plan_id})
+    assert relinked.status_code == 200, relinked.text
+    assert (await client.delete(f"/money-plans/{plan_id}")).status_code == 204
+    retained = await client.get(route)
+    assert retained.status_code == 200, retained.text
+    assert retained.json()["allocations"][0]["money_plan_id"] is None

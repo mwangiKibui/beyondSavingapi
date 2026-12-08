@@ -137,7 +137,7 @@ async def test_repeat_worker_respects_disabled_and_archived_plans():
             )
             archived = await create_money_plan(
                 pool, user_id=user, name="Archived", period="monthly",
-                starts_at=starts_at, ends_at=ends_at, repeat_after_end=True,
+                starts_at=starts_at + timedelta(days=1), ends_at=ends_at, repeat_after_end=True,
             )
             await pool.execute("UPDATE money_plans SET status='archived' WHERE id=$1", archived["id"])
             for enabled in (True, False):
@@ -148,5 +148,17 @@ async def test_repeat_worker_respects_disabled_and_archived_plans():
 
             await create_due_money_plans(pool, now=ends_at, user_id=user)
             assert len(await list_money_plans(pool, user_id=user, status=None)) == 2
+
+            await update_money_plan(pool, user_id=user, plan_id=normal["id"], changes={"repeat_after_end": True})
+            manual = await create_money_plan(
+                pool, user_id=user, name="Already planned", period="custom",
+                starts_at=ends_at, ends_at=midnight(date(2028, 3, 1)),
+            )
+            await create_due_money_plans(pool, now=ends_at, user_id=user)
+            plans = await list_money_plans(pool, user_id=user, status=None)
+            assert len(plans) == 3
+            assert plans[0]["id"] == manual["id"]
+            assert plans[0]["repeat_after_end"] is False
+            assert (await get_money_plan(pool, user_id=user, plan_id=normal["id"]))["repeat_generated_at"] is not None
         finally:
             await pool.execute("DELETE FROM users WHERE id=$1", user)

@@ -51,7 +51,6 @@ async def create_money_plan(
     ends_at: datetime,
     repeat_after_end: bool = False,
 ) -> dict:
-    # Overlapping windows let a user compare several plans for the same period.
     row = await pool.fetchrow(
         f"""
         INSERT INTO money_plans (user_id, name, period, starts_at, ends_at, repeat_after_end)
@@ -321,15 +320,12 @@ async def start_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) 
     return await _failed_draft_action(pool, user_id=user_id, plan_id=plan_id)
 
 
-async def delete_draft_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) -> str:
-    """Only a draft and its entries can be deleted."""
-    result = await pool.execute(
-        f"DELETE FROM money_plans WHERE id = $1 AND user_id = $2 AND {plan_status()} = 'draft'",
+async def delete_money_plan(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) -> bool:
+    deleted_id = await pool.fetchval(
+        "DELETE FROM money_plans WHERE id = $1 AND user_id = $2 RETURNING id",
         plan_id, user_id,
     )
-    if result != "DELETE 0":
-        return "deleted"
-    return await _failed_draft_action(pool, user_id=user_id, plan_id=plan_id)
+    return deleted_id is not None
 
 
 async def _failed_draft_action(pool: asyncpg.Pool, *, user_id: UUID, plan_id: UUID) -> str:

@@ -50,8 +50,8 @@ async def test_report_reuses_actuals_for_explicit_and_fallback_matches(reporter,
             VALUES ($1, $2, 'custom', $3::date::timestamp AT TIME ZONE 'Africa/Nairobi',
                     $4::date::timestamp AT TIME ZONE 'Africa/Nairobi')
             RETURNING id
-        """, owner, name, start, end)
-        for name in ("Alpha & Beta", "Overlapping plan")
+        """, owner, name, starts_at, end)
+        for name, starts_at in (("Alpha & Beta", start), ("Overlapping plan", start - timedelta(days=1)))
     ]
     account = await pool.fetchval("""
         INSERT INTO accounts(user_id,account_type,nickname,account_number)
@@ -100,6 +100,15 @@ async def test_report_reuses_actuals_for_explicit_and_fallback_matches(reporter,
     await allocate(40, loan_id=loan, loan_role="overdraft_repayment", linked=loan_entry)
     await allocate(3, loan_id=loan, loan_role="charge")
     await allocate(5, loan_id=loan, loan_role="charge", day=end)
+
+    summary = await client.get("/reports/budget-plans", params={"from": str(start), "to": str(start)})
+    assert summary.status_code == 200, summary.text
+    by_id = {row["id"]: row for row in summary.json()}
+    assert set(by_id) == {str(plan), str(overlapping)}
+    assert Decimal(by_id[str(plan)]["planned_money_out"]) == 400
+    assert Decimal(by_id[str(plan)]["actual_money_out"]) == 100
+    assert Decimal(by_id[str(overlapping)]["actual_money_out"]) == 11
+    assert Decimal(by_id[str(plan)]["actual_money_in"]) == 0
 
     url = "/reports/plan-vs-actual"
     filters = {"plan_id": str(plan)}

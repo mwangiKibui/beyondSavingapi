@@ -64,8 +64,8 @@ async def test_nairobi_status_boundaries_and_list_filters(planner):
     starts_today = await create(client, midnight(0), midnight(2))
     last_day_today = await create(client, midnight(-1), midnight(1))
     closed = await create(client, midnight(-1), midnight(0))
-    legacy = await create(client, midnight(-1), midnight(0) + timedelta(hours=23))
-    archived = await create(client, midnight(-1), midnight(1))
+    legacy = await create(client, midnight(-2), midnight(0) + timedelta(hours=23))
+    archived = await create(client, midnight(-3), midnight(1))
     await pool.execute("UPDATE money_plans SET status='archived' WHERE id=$1", archived["id"])
 
     expected = {
@@ -88,7 +88,7 @@ async def test_nairobi_status_boundaries_and_list_filters(planner):
     assert future["status_since"] == future["created_at"]
 
 
-async def test_only_owned_draft_can_start_or_be_deleted(planner, monkeypatch):
+async def test_only_owned_draft_can_start_and_owned_plans_can_be_deleted(planner, monkeypatch):
     client, _, _, other = planner
     draft = await create(client, midnight(2), midnight(3))
     closed = await create(client, midnight(-2), midnight(0))
@@ -104,9 +104,9 @@ async def test_only_owned_draft_can_start_or_be_deleted(planner, monkeypatch):
     assert started["status"] == "active"
     assert started["started_at"] == started["status_since"]
     assert (await client.get(url)).json()["status"] == "active"
-    assert (await client.delete(url)).status_code == 409
+    assert (await client.delete(url)).status_code == 204
     assert (await client.post(f"{plan_url(closed)}/start")).status_code == 409
-    assert (await client.delete(plan_url(closed))).status_code == 409
+    assert (await client.delete(plan_url(closed))).status_code == 204
     assert (await client.delete(plan_url(disposable))).status_code == 204
 
 
@@ -153,3 +153,19 @@ async def test_closed_plan_actuals_and_unallocated_are_scoped_to_plan(planner):
     assert result["unallocated"] == {"count": 1, "amount": "45.00"}
     assert Decimal(result["actual"]["spending"]) == Decimal("1000.00")
     assert result["entry_actuals"] == {entry.json()["id"]: "300.00"}
+
+
+async def test_nested_windows_are_allowed_but_identical_calendar_dates_conflict(planner):
+    client, _, _, _ = planner
+    start = midnight(1)
+    await create(client, start, midnight(32))
+    week = await create(client, start, midnight(8))
+    await create(client, start, midnight(4))
+    duplicate = await client.post("/money-plans", json={
+        "name": "Different alias", "period": "weekly",
+        "starts_at": (start + timedelta(hours=1)).isoformat(),
+        "ends_at": (midnight(8) - timedelta(seconds=1)).isoformat(),
+    })
+    assert duplicate.status_code == 409
+    changed = await client.patch(f"/money-plans/{week['id']}", json={"ends_at": midnight(4).isoformat()})
+    assert changed.status_code == 409
