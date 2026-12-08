@@ -1,4 +1,5 @@
 import logging
+from datetime import date
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -195,16 +196,18 @@ def test_get_account_summary_success(client, fake_user, fake_pool, monkeypatch):
     assert body == {"items": [item]}
 
 
-def test_get_account_summary_forwards_account_id_filter(client, fake_user, fake_pool, monkeypatch):
+def test_get_account_summary_forwards_account_and_date_filters(client, fake_user, fake_pool, monkeypatch):
     account_id = str(uuid4())
     get_account_summary_mock = AsyncMock(return_value=[])
     monkeypatch.setattr("app.api.reports.get_account_summary", get_account_summary_mock)
 
-    response = client.get("/reports/accounts", params={"account_id": account_id})
+    response = client.get("/reports/accounts", params={"account_id": account_id, "from": "2026-10-25", "to": "2026-11-24"})
 
     assert response.status_code == 200
     _, kwargs = get_account_summary_mock.call_args
     assert str(kwargs["account_id"]) == account_id
+    assert kwargs["from_date"] == date(2026, 10, 25)
+    assert kwargs["to_date"] == date(2026, 11, 24)
     assert kwargs["user_id"] == fake_user
 
 

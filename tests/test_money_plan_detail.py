@@ -29,7 +29,8 @@ def detail_client(client):
     now = datetime.now(timezone.utc)
     conn.fetchrow.return_value = dict(
         id=plan_id, name="Test", period="monthly", starts_at=now, ends_at=now,
-        currency="KES", status="draft", converted_at=None, created_at=now, updated_at=now,
+        currency="KES", status="draft", started_at=None, status_since=now, created_at=now, updated_at=now,
+        alert_category_ids=[], alert_templates="{}", alert_level_templates="{}", alert_threshold=80,
     )
     app.dependency_overrides[get_current_user_id] = lambda: user_id
     app.dependency_overrides[get_pool] = lambda: pool

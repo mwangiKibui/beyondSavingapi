@@ -67,9 +67,9 @@ async def test_repeat_worker_copies_entries_and_alerts_once_and_continues():
                 "alert_category_ids": [category], "alert_level_templates": templates,
             })
             await pool.execute("""
-                UPDATE money_plans SET status='converted', converted_at=now() WHERE id=$1
+                UPDATE money_plans SET started_at=now() WHERE id=$1
             """, plan["id"])
-            # Converted plans allow repeat changes independently of their window settings.
+            # Plans that have already started still allow repeat changes.
             updated = await update_money_plan(
                 pool, user_id=user, plan_id=plan["id"], changes={"repeat_after_end": True},
             )

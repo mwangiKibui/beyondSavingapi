@@ -15,6 +15,8 @@ from uuid import UUID
 
 import asyncpg
 
+from app.services.money_plan_status import plan_status
+
 # Newest matching statement rows keyed into payees, at most. Keying is
 # Python CPU on the event loop (~14 µs a row: 500 rows ~7 ms), so it stays bounded.
 PAYEE_ROW_CAP = 500
@@ -79,7 +81,7 @@ async def search_money_plans(
 ) -> tuple[list[dict], int]:
     where = "FROM money_plans p WHERE p.user_id = $1 AND p.name ILIKE $2"
     sql = f"""
-        SELECT p.id, p.name, p.period, p.status, p.starts_at, count(*) OVER () AS total_count
+        SELECT p.id, p.name, p.period, {plan_status("p.")} AS status, p.starts_at, count(*) OVER () AS total_count
         {where}
         ORDER BY p.starts_at DESC, p.id
     """
