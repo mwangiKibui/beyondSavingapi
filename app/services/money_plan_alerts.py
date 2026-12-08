@@ -3,6 +3,7 @@ import logging
 
 import asyncpg
 
+from app.services.money_plan_status import NAIROBI_TODAY, plan_start_day, plan_status
 from app.services.row_kind import ALLOCATION_KIND_SQL, CASH_SUB_LEDGER_SQL, DEBT_ACCOUNT_TYPES_SQL
 
 logger = logging.getLogger(__name__)
@@ -14,7 +15,7 @@ async def evaluate_plan_alerts(pool: asyncpg.Pool) -> None:
     # level update and inbox insert commit together, including on worker retries.
     await pool.execute(f"""
         WITH current_day AS (
-            SELECT (now() AT TIME ZONE 'Africa/Nairobi')::date AS today
+            SELECT {NAIROBI_TODAY} AS today
         ), active AS (
             SELECT p.id, p.user_id, p.name, p.currency, p.alert_category_ids,
                    CASE WHEN p.alert_level_templates <> '{{}}'::jsonb THEN p.alert_level_templates -> 'app'
@@ -22,13 +23,10 @@ async def evaluate_plan_alerts(pool: asyncpg.Pool) -> None:
                        COALESCE(p.alert_threshold, GREATEST(50, LEAST(99, round(u.near_threshold * 100))))::text,
                        p.alert_templates ->> 'app', '100', p.alert_templates ->> 'app', '101', p.alert_templates ->> 'app'
                    ) END AS app_templates,
-                   (p.starts_at AT TIME ZONE 'Africa/Nairobi')::date AS first_day,
-                   ((p.ends_at - interval '1 microsecond') AT TIME ZONE 'Africa/Nairobi')::date AS last_day,
+                   LEAST({plan_start_day("p.")}, (p.started_at AT TIME ZONE 'Africa/Nairobi')::date) AS first_day,
                    d.today
             FROM money_plans p JOIN users u ON u.id = p.user_id CROSS JOIN current_day d
-            WHERE p.status <> 'archived' AND cardinality(p.alert_category_ids) > 0
-              AND d.today BETWEEN (p.starts_at AT TIME ZONE 'Africa/Nairobi')::date
-                AND ((p.ends_at - interval '1 microsecond') AT TIME ZONE 'Africa/Nairobi')::date
+            WHERE {plan_status("p.")} = 'active' AND cardinality(p.alert_category_ids) > 0
         ), planned AS (
             SELECT p.id, e.category_id, SUM(e.amount) AS cap
             FROM active p JOIN money_plan_entries e ON e.plan_id = p.id

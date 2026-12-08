@@ -95,6 +95,7 @@ async def test_rename_preserves_omitted_fields_and_accepts_explicit_null(draft):
     assert metadata["updated_at"] > original["updated_at"]
     assert metadata.keys() == original.keys() - {
         "entries", "summary", "entry_count", "alert_category_ids", "alert_level_templates",
+        "actual", "entry_actuals", "unallocated",
     }
     for key in metadata.keys() - {"name", "updated_at"}:
         assert metadata[key] == original[key]
@@ -125,16 +126,12 @@ async def test_concurrent_metadata_changes_preserve_each_other_and_entries(draft
     assert changed["entries"] == original["entries"] and changed["summary"] == original["summary"]
 
 
-async def test_patch_only_changes_owned_drafts(draft, monkeypatch):
+async def test_patch_only_changes_owned_non_archived_plans(draft, monkeypatch):
     http, pool, url, plan_id = draft
     assert (await http.patch(f"/money-plans/{uuid4()}", json={"name": "Other"})).status_code == 404
     with monkeypatch.context() as other:
         other.setitem(app.dependency_overrides, get_current_user_id, lambda: uuid4())
         assert (await http.patch(url, json={"name": "Other"})).status_code == 404
-    for status in ["converted", "archived"]:
-        await pool.execute(
-            """UPDATE money_plans SET status=$2,
-               converted_at=CASE WHEN $2='converted' THEN now() END WHERE id=$1""", plan_id, status,
-        )
-        assert (await http.patch(url, json={"name": "Other"})).status_code == 409
+    await pool.execute("UPDATE money_plans SET status='archived' WHERE id=$1", plan_id)
+    assert (await http.patch(url, json={"name": "Other"})).status_code == 409
     assert await pool.fetchval("SELECT name FROM money_plans WHERE id=$1", plan_id) == "January"

@@ -1,6 +1,7 @@
 """Cash-report regressions on a migrated LOANS_TEST_DATABASE_URL."""
 import csv
 import io
+from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -82,6 +83,12 @@ async def test_debt_and_cash_sides_and_split_allocations(loan_client):
     assert [r["account_id"] for r in dashboard["accounts"]] == [str(cash)]
     summary, = (await get("/reports/accounts"))["items"]
     assert (summary["account_id"], Decimal(summary["money_in"]), Decimal(summary["money_out"])) == (str(cash), 200, 1585)
+    same_day, = (await get("/reports/accounts", {"from": str(today), "to": str(today)}))["items"]
+    assert same_day == summary
+    yesterday = str(today - timedelta(days=1))
+    out_of_range, = (await get("/reports/accounts", {"from": yesterday, "to": yesterday}))["items"]
+    assert out_of_range["account_id"] == str(cash)
+    assert Decimal(out_of_range["money_in"]) == Decimal(out_of_range["money_out"]) == 0
     assert await plan_totals(conn, user_id=user, currency="KES", starts_at=today, ends_at=today) == (200, 1585, 0)
 
     plan = await conn.fetchval(

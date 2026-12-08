@@ -7,6 +7,7 @@ test_reports_get.py's own GET /reports/accounts tests.
 import csv
 import io
 import logging
+from datetime import date
 from decimal import Decimal
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -85,17 +86,24 @@ def test_export_account_summary_csv_success_shape_and_rows(client, fake_user, fa
     assert rows[2] == ["M-Pesa", "500.00", "200.00"]
 
 
-def test_export_account_summary_csv_forwards_account_id_filter(client, fake_user, fake_pool, monkeypatch):
+@pytest.mark.parametrize("extension", ["csv", "pdf"])
+def test_account_summary_export_forwards_account_and_date_filters(client, fake_user, fake_pool, monkeypatch, extension):
     account_id = str(uuid4())
     mock = AsyncMock(return_value=[])
     monkeypatch.setattr("app.api.reports.get_account_summary", mock)
+    monkeypatch.setattr("app.api.reports.get_account", AsyncMock(return_value={"nickname": "Cash"}))
 
-    response = client.get("/reports/accounts/export.csv", params={"account_id": account_id})
+    response = client.get(
+        f"/reports/accounts/export.{extension}",
+        params={"account_id": account_id, "from": "2026-10-25", "to": "2026-11-24"},
+    )
 
     assert response.status_code == 200
     _, kwargs = mock.call_args
     assert str(kwargs["account_id"]) == account_id
     assert kwargs["user_id"] == fake_user
+    assert kwargs["from_date"] == date(2026, 10, 25)
+    assert kwargs["to_date"] == date(2026, 11, 24)
 
 
 def test_export_account_summary_csv_logs_and_returns_generic_500_on_unexpected_error(

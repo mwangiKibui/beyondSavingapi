@@ -25,7 +25,8 @@ def _created(**overrides) -> dict:
         "ends_at": "2026-11-30T23:59:59+00:00",
         "currency": "KES",
         "status": "draft",
-        "converted_at": None,
+        "started_at": None,
+        "status_since": "2026-10-27T00:00:00+00:00",
         "created_at": "2026-10-27T00:00:00+00:00",
         "updated_at": "2026-10-27T00:00:00+00:00",
         **overrides,
@@ -86,7 +87,7 @@ def test_create_money_plan_success(client, fake_user, fake_pool, monkeypatch):
     body = response.json()
     assert body["status"] == "draft"
     assert body["currency"] == "KES"
-    assert body["converted_at"] is None
+    assert body["started_at"] is None
 
     _, kwargs = mock_create.call_args
     assert kwargs["user_id"] == fake_user

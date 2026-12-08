@@ -58,7 +58,7 @@ async def test_copy_preserves_planning_details_and_refreshes_only_live_balances(
     for line in lines:
         response = await client.post(url + "/entries", json=line)
         assert response.status_code == 201, response.text
-    await pool.execute("UPDATE money_plans SET status='converted', converted_at=now() WHERE user_id=$1", owner)
+    await pool.execute("UPDATE money_plans SET started_at=now() WHERE user_id=$1", owner)
     before = (await client.get(url)).json()
     loans_before = (await client.get("/loans")).json()
 
@@ -67,7 +67,7 @@ async def test_copy_preserves_planning_details_and_refreshes_only_live_balances(
     result = response.json()
     copy_url = "/money-plans/" + result["id"]
     assert result["id"] != before["id"] and result["name"] == "February"
-    assert result["status"] == "draft" and result["converted_at"] is None and result["currency"] == "USD"
+    assert result["status"] == "draft" and result["started_at"] is None and result["currency"] == "USD"
     assert result["entry_count"] == len(lines) and result["summary"] == before["summary"]
     copied = (await client.get(copy_url)).json()["entries"]
     for old, new in zip(before["entries"], copied, strict=True):

@@ -21,16 +21,18 @@ from app.repositories.money_plans import (
     duplicate_money_plan,
     get_money_plan,
     list_money_plans,
+    start_money_plan,
     update_money_plan,
     update_money_plan_entry,
 )
+
+from app.services.money_plan_status import PlanStatus
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["money-plans"])
 
 Period = Literal["daily", "weekly", "monthly", "annual", "custom"]
-PlanStatus = Literal["draft", "converted", "archived"]
 
 
 def _clean_optional_text(value: str | None) -> str | None:
@@ -120,8 +122,9 @@ class MoneyPlanResponse(BaseModel):
     starts_at: datetime
     ends_at: datetime
     currency: str
-    status: str
-    converted_at: datetime | None
+    status: PlanStatus
+    started_at: datetime | None = None
+    status_since: datetime
     created_at: datetime
     updated_at: datetime
     repeat_after_end: bool = False
@@ -226,8 +229,23 @@ class MoneyPlanEntryDetail(MoneyPlanEntryResponse):
     loan_kind: Literal["loan", "overdraft"] | None = None
 
 
+class MoneyPlanActual(BaseModel):
+    income: Decimal
+    spending: Decimal
+    loan_repayments: Decimal
+    savings: Decimal
+
+
+class MoneyPlanUnallocated(BaseModel):
+    count: int
+    amount: Decimal
+
+
 class MoneyPlanDetailResponse(MoneyPlanListItem):
     entries: list[MoneyPlanEntryDetail]
+    actual: MoneyPlanActual | None = None
+    entry_actuals: dict[UUID, Decimal] | None = None
+    unallocated: MoneyPlanUnallocated | None = None
     alert_category_ids: list[UUID] = Field(default_factory=list)
     alert_level_templates: dict[str, dict[str, str]] = Field(default_factory=dict)
 
@@ -331,11 +349,30 @@ async def update_money_plan_endpoint(
     if plan == "not_found":
         raise HTTPException(status_code=404, detail="Money plan not found")
     if plan == "not_draft":
-        raise HTTPException(status_code=409, detail="Only draft plans can be updated")
+        raise HTTPException(status_code=409, detail="Archived plans cannot be updated")
     if plan == "loan_currency_conflict":
         raise HTTPException(status_code=409, detail="Unlink loans in other currencies before changing the plan currency")
     if plan == "invalid_window":
         raise HTTPException(status_code=422, detail="ends_at must be after starts_at")
+    return plan
+
+
+@router.post("/money-plans/{plan_id}/start", response_model=MoneyPlanResponse)
+async def start_money_plan_endpoint(
+    plan_id: UUID,
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    _require_pool(pool)
+    try:
+        plan = await start_money_plan(pool, user_id=user_id, plan_id=plan_id)
+    except Exception:
+        logger.exception("Unexpected error starting money plan %s for user %s", plan_id, user_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+    if plan == "not_found":
+        raise HTTPException(status_code=404, detail="Money plan not found")
+    if plan == "not_draft":
+        raise HTTPException(status_code=409, detail="Only draft plans can start early")
     return plan
 
 
@@ -358,7 +395,6 @@ async def delete_money_plan_endpoint(
     if outcome == "not_found":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Money plan not found")
     if outcome == "not_draft":
-        # Converted plans back a budget plan; archived ones are kept on purpose.
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only draft plans can be deleted")
 
 

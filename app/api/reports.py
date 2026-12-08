@@ -17,6 +17,7 @@ from app.repositories.accounts import get_account
 from app.repositories.reports import (
     ReportFilters,
     build_report,
+    complete_category_breakdown,
     fetch_report_rows,
     get_account_summary,
     get_budget_plans_report,
@@ -228,6 +229,7 @@ async def get_report_endpoint(
     to_date: date | None = Query(default=None, alias="to"),
     direction: Direction | None = None,
     currency: str | None = Query(default=None),
+    category_type: CategoryType | None = None,
 ) -> dict:
     _require_pool(pool)
 
@@ -242,6 +244,10 @@ async def get_report_endpoint(
             currency=currency,
         )
         report = await get_report(pool, filters)
+        if category_type is not None:
+            report["by_category"] = await complete_category_breakdown(
+                pool, user_id=user_id, category_type=category_type, breakdown=report["by_category"],
+            )
     except HTTPException:
         raise
     except Exception:
@@ -364,14 +370,17 @@ async def get_account_summary_endpoint(
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
     account_id: UUID | None = Query(default=None),
+    from_date: date | None = Query(default=None, alias="from"),
+    to_date: date | None = Query(default=None, alias="to"),
 ) -> dict:
     """Account Summary (ab-150) - every account the user has, or just the
-    one matching account_id, all-time with no date dimension at all (see
-    get_account_summary's own docstring)."""
+    one matching account_id, with optional transaction date bounds."""
     _require_pool(pool)
 
     try:
-        items = await get_account_summary(pool, user_id=user_id, account_id=account_id)
+        items = await get_account_summary(
+            pool, user_id=user_id, account_id=account_id, from_date=from_date, to_date=to_date,
+        )
     except HTTPException:
         raise
     except Exception:
@@ -425,11 +434,15 @@ async def export_account_summary_csv_endpoint(
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
     account_id: UUID | None = Query(default=None),
+    from_date: date | None = Query(default=None, alias="from"),
+    to_date: date | None = Query(default=None, alias="to"),
 ) -> Response:
     _require_pool(pool)
 
     try:
-        items = await get_account_summary(pool, user_id=user_id, account_id=account_id)
+        items = await get_account_summary(
+            pool, user_id=user_id, account_id=account_id, from_date=from_date, to_date=to_date,
+        )
     except HTTPException:
         raise
     except Exception:
@@ -448,11 +461,15 @@ async def export_account_summary_pdf_endpoint(
     user_id: UUID = Depends(get_current_user_id),
     pool: asyncpg.Pool | None = Depends(get_pool),
     account_id: UUID | None = Query(default=None),
+    from_date: date | None = Query(default=None, alias="from"),
+    to_date: date | None = Query(default=None, alias="to"),
 ) -> Response:
     _require_pool(pool)
 
     try:
-        items = await get_account_summary(pool, user_id=user_id, account_id=account_id)
+        items = await get_account_summary(
+            pool, user_id=user_id, account_id=account_id, from_date=from_date, to_date=to_date,
+        )
         account_name = None
         if account_id is not None:
             account = await get_account(pool, account_id=account_id, user_id=user_id)
@@ -468,7 +485,8 @@ async def export_account_summary_pdf_endpoint(
 
     rows = [[item["account_nickname"], str(item["money_in"]), str(item["money_out"])] for item in items]
     pdf_bytes = build_simple_table_pdf(
-        "Account Summary", ["Account", "Money In", "Money Out"], rows, account_name=account_name
+        "Account Summary", ["Account", "Money In", "Money Out"], rows,
+        account_name=account_name, from_date=from_date, to_date=to_date,
     )
     return _pdf_response(pdf_bytes, filename="account-summary.pdf")
 

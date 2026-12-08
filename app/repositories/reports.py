@@ -59,7 +59,7 @@ async def resolve_report_currency(pool: asyncpg.Pool, *, user_id: UUID, currency
     return await pool.fetchval("SELECT default_currency FROM users WHERE id = $1", user_id)
 
 
-async def fetch_report_rows(pool: asyncpg.Pool, filters: ReportFilters) -> list[dict]:
+async def fetch_report_rows(pool: asyncpg.Pool | asyncpg.Connection, filters: ReportFilters) -> list[dict]:
     """One row per (transaction, allocation) pair matching the filters -
     LEFT JOIN so a transaction with zero allocations still appears once,
     with every allocation-side column NULL. This is the single query
@@ -80,6 +80,7 @@ async def fetch_report_rows(pool: asyncpg.Pool, filters: ReportFilters) -> list[
         f"""
         SELECT
             t.id AS transaction_id,
+            t.account_id,
             t.txn_date,
             t.amount AS txn_amount,
             t.currency AS txn_currency,
@@ -91,7 +92,7 @@ async def fetch_report_rows(pool: asyncpg.Pool, filters: ReportFilters) -> list[
             sl.role AS sub_ledger_role,
             acc.account_type,
             acc.nickname AS account_nickname,
-            a.id AS allocation_id, a.loan_role,
+            a.id AS allocation_id, a.loan_role, a.loan_id, a.source_account_id,
             a.category_id,
             c.name AS category_name,
             c.type AS category_type,
@@ -247,21 +248,24 @@ async def get_report(pool: asyncpg.Pool, filters: ReportFilters) -> dict:
     return build_report(rows, currency=filters.currency)
 
 
+async def complete_category_breakdown(
+    pool: asyncpg.Pool, *, user_id: UUID, category_type: str, breakdown: list[dict],
+) -> list[dict]:
+    categories = await pool.fetch("""
+        SELECT id AS category_id, name AS category_name, type AS category_type, entry_type
+        FROM categories
+        WHERE user_id = $1 AND type = $2
+        ORDER BY name, id
+    """, user_id, category_type)
+    totals = {item["category_id"]: item["total"] for item in breakdown}
+    return [{**category, "total": totals.get(category["category_id"], ZERO)} for category in categories]
+
+
 async def get_category_summary(pool: asyncpg.Pool, filters: ReportFilters, *, category_type: str) -> list[dict]:
-    """Category Summary export's own data (ab-152, GET
-    /reports/categories/export.csv|.pdf) - reuses build_report's own
-    by-category aggregation (the exact same `by_category` figures GET
-    /reports already serves) and just filters it down to one
-    category_type ("expense" or "income"), rather than re-deriving the
-    category breakdown from scratch. filters.account_id/direction are
-    expected to be None here (the export only takes category_type/
-    from/to) - threading the same ReportFilters dataclass through keeps
-    this on the exact same fetch-then-aggregate pipeline as every other
-    /reports endpoint.
-    """
-    rows = await fetch_report_rows(pool, filters)
-    report = build_report(rows, currency=filters.currency)
-    return [item for item in report["by_category"] if item["category_type"] == category_type]
+    report = await get_report(pool, filters)
+    return await complete_category_breakdown(
+        pool, user_id=filters.user_id, category_type=category_type, breakdown=report["by_category"],
+    )
 
 
 def build_csv_rows(rows: list[dict]) -> list[dict]:
@@ -306,14 +310,16 @@ async def get_report_csv_rows(pool: asyncpg.Pool, filters: ReportFilters) -> lis
     return build_csv_rows(rows)
 
 
-async def fetch_account_summary_rows(pool: asyncpg.Pool, *, user_id: UUID, account_id: UUID | None) -> list[dict]:
+async def fetch_account_summary_rows(
+    pool: asyncpg.Pool, *, user_id: UUID, account_id: UUID | None,
+    from_date: date | None = None, to_date: date | None = None,
+) -> list[dict]:
     """One row per (account, transaction, allocation) triple backing
     Account Summary (ab-150, GET /reports/accounts) - LEFT JOINed all the
     way so an account with zero transactions, or a transaction with zero
     allocations, still appears once with the missing side's columns
-    NULL. **All-time, no date filter at all** - unlike fetch_report_rows
-    above, this report is explicitly scoped to "every account we have,"
-    not a date window.
+    NULL. Date bounds filter transactions in the join so an account
+    without activity in the selected window still appears.
 
     2026-10-02 feedback: money_in/money_out must reflect what we actually
     RECONCILED, not a transaction's raw amount - we only know what the
@@ -344,6 +350,8 @@ async def fetch_account_summary_rows(pool: asyncpg.Pool, *, user_id: UUID, accou
         FROM accounts a
         LEFT JOIN (transactions t LEFT JOIN sub_ledgers sl ON sl.id = t.sub_ledger_id)
             ON t.account_id = a.id AND {CASH_SUB_LEDGER_SQL}
+              AND ($3::date IS NULL OR t.txn_date >= $3)
+              AND ($4::date IS NULL OR t.txn_date <= $4)
         LEFT JOIN allocations al ON al.transaction_id = t.id
         LEFT JOIN categories c ON c.id = al.category_id
         LEFT JOIN accounts src_acc ON src_acc.id = al.source_account_id
@@ -354,6 +362,8 @@ async def fetch_account_summary_rows(pool: asyncpg.Pool, *, user_id: UUID, accou
         """,
         user_id,
         account_id,
+        from_date,
+        to_date,
     )
     return [dict(row) for row in rows]
 
@@ -406,10 +416,15 @@ def build_account_summary(rows: list[dict]) -> list[dict]:
     return sorted(summary.values(), key=lambda b: b["account_nickname"])
 
 
-async def get_account_summary(pool: asyncpg.Pool, *, user_id: UUID, account_id: UUID | None) -> list[dict]:
+async def get_account_summary(
+    pool: asyncpg.Pool, *, user_id: UUID, account_id: UUID | None,
+    from_date: date | None = None, to_date: date | None = None,
+) -> list[dict]:
     """Account Summary's own data (ab-150) - fetches the shared row set
     and aggregates it in one pass, same convention as get_report above."""
-    rows = await fetch_account_summary_rows(pool, user_id=user_id, account_id=account_id)
+    rows = await fetch_account_summary_rows(
+        pool, user_id=user_id, account_id=account_id, from_date=from_date, to_date=to_date,
+    )
     return build_account_summary(rows)
 
 
