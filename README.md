@@ -172,6 +172,12 @@ Config is centralized in `app.core.config.Settings`, loaded once via
 docker-compose's `environment:` block in dev) with `.env` as a fallback
 for running outside Docker.
 
+## Institution directory
+
+Use **Admin → Institutions** to add, update, retire or restore providers.
+The [Kenya institution directory runbook](docs/institution-directory-runbook.md)
+covers official sources, the annual refresh and the admin unlisted-names endpoint.
+
 ## Password reset email
 
 With Docker Compose running, request a reset for a local user and open the
