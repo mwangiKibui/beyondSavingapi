@@ -81,6 +81,21 @@ async def validate_plan_entry_link(
         raise AllocationRejected(422, "The plan entry must cover the transaction date and currency.")
 
 
+async def has_plan_for_transaction(pool, *, user_id: UUID, transaction: dict) -> bool:
+    if is_debt_ledger(transaction):
+        return False
+    return await pool.fetchval(
+        f"""
+        SELECT EXISTS (
+            SELECT 1 FROM money_plans p
+            WHERE p.user_id = $1 AND p.status <> 'archived' AND p.currency = $2
+              AND $3::date BETWEEN {plan_start_day('p.')} AND {plan_end_day('p.')}
+        )
+        """,
+        user_id, transaction["currency"], transaction["txn_date"],
+    )
+
+
 async def suggest_plan_entries(
     pool, *, user_id: UUID, transaction: dict, kind: PlanEntryLinkKind,
     category_id: UUID | None, loan_id: UUID | None, amount: Decimal | None,
@@ -95,8 +110,9 @@ async def suggest_plan_entries(
         WHERE p.user_id = $1 AND p.status <> 'archived' AND p.currency = $2
           AND $3::date BETWEEN {plan_start_day('p.')} AND {plan_end_day('p.')}
           AND e.kind = $4 AND e.entry_type = $5
+          AND ($7::uuid IS NULL OR e.category_id = $7)
           AND ($6::uuid IS NULL OR e.loan_id IS NULL OR e.loan_id = $6)
-        ORDER BY (e.loan_id = $6) DESC NULLS LAST, (e.category_id = $7) DESC NULLS LAST,
+        ORDER BY (e.loan_id = $6) DESC NULLS LAST,
                  (e.account_id = $8) DESC NULLS LAST,
                  ABS(e.amount - $9) <= GREATEST(e.amount, $9) / 10 DESC,
                  ABS(e.amount - $9), ABS(e.expected_date - $3::date) NULLS LAST, p.starts_at DESC, e.id

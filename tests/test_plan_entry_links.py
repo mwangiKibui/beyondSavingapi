@@ -35,6 +35,24 @@ async def test_suggestions_scope_owner_dates_currency_and_rank_amount(loan_clien
     await plan_entry(conn, other)
     result = await client.get(f"/transactions/{transaction}/plan-entry-suggestions", params={"kind": "expense"})
     assert result.status_code == 200, result.text
+    assert (await client.get(f"/transactions/{transaction}/plan-entry-suggestions")).json() == {
+        "has_plan": True, "items": [],
+    }
+    category = await conn.fetchval(
+        "INSERT INTO categories (user_id, name, type) VALUES ($1, 'Exact category', 'expense') RETURNING id",
+        owner,
+    )
+    await conn.execute("UPDATE money_plan_entries SET category_id=$1 WHERE id=$2", category, far)
+    filtered = await client.get(f"/transactions/{transaction}/plan-entry-suggestions",
+                                params={"kind": "expense", "category_id": str(category)})
+    assert [item["id"] for item in filtered.json()["items"]] == [far]
+    txn_date = await conn.fetchval("SELECT txn_date FROM transactions WHERE id=$1", transaction)
+    draft = await client.get("/transactions/plan-entry-suggestions/draft", params={
+        "account_id": str(cash), "txn_date": txn_date.isoformat(), "direction": "out",
+        "kind": "expense", "category_id": str(category), "amount": "5000",
+    })
+    assert draft.status_code == 200, draft.text
+    assert [item["id"] for item in draft.json()["items"]] == [far]
     items = result.json()["items"]
     assert [item["id"] for item in items] == [near, far]
     assert items[0]["plan_name"] == "Plan A"

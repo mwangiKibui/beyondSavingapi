@@ -49,7 +49,7 @@ from app.services.closed_periods import CLOSED_PERIOD, closed_ids
 from app.repositories import closed_periods as closed_periods_repo
 from app.repositories.category_suggestions import get_user_categories
 from app.services.plan_entry_links import (
-    PlanEntryLinkKind, split_link_kind, suggest_plan_entries, validate_plan_entry_link,
+    PlanEntryLinkKind, has_plan_for_transaction, split_link_kind, suggest_plan_entries, validate_plan_entry_link,
 )
 from app.services.row_kind import is_debt_ledger
 from app.services.loan_allocations import (
@@ -274,13 +274,14 @@ class PlanEntrySuggestion(BaseModel):
 
 
 class PlanEntrySuggestionsResponse(BaseModel):
+    has_plan: bool = False
     items: list[PlanEntrySuggestion]
 
 
 @router.get("/{transaction_id}/plan-entry-suggestions", response_model=PlanEntrySuggestionsResponse)
 async def plan_entry_suggestions_endpoint(
     transaction_id: UUID,
-    kind: PlanEntryLinkKind,
+    kind: PlanEntryLinkKind | None = None,
     category_id: UUID | None = None,
     loan_id: UUID | None = None,
     amount: Decimal | None = Query(default=None, gt=0),
@@ -294,6 +295,8 @@ async def plan_entry_suggestions_endpoint(
         transaction = await get_transaction(pool, transaction_id=transaction_id, user_id=user_id)
         if transaction is None:
             raise HTTPException(404, "Transaction not found")
+        if kind is None:
+            return {"items": [], "has_plan": await has_plan_for_transaction(pool, user_id=user_id, transaction=transaction)}
         items = await suggest_plan_entries(
             pool, user_id=user_id, transaction=transaction, kind=kind,
             category_id=category_id, loan_id=loan_id, amount=amount,
@@ -303,7 +306,51 @@ async def plan_entry_suggestions_endpoint(
     except Exception:
         logger.exception("Could not suggest plan entries for transaction %s", transaction_id)
         raise HTTPException(500, GENERIC_ERROR_MESSAGE) from None
-    return {"items": items}
+    return {"items": items, "has_plan": bool(items)}
+
+
+@router.get("/plan-entry-suggestions/draft", response_model=PlanEntrySuggestionsResponse)
+async def draft_plan_entry_suggestions_endpoint(
+    account_id: UUID,
+    txn_date: date,
+    direction: Direction,
+    sub_ledger_id: UUID | None = None,
+    kind: PlanEntryLinkKind | None = None,
+    category_id: UUID | None = None,
+    loan_id: UUID | None = None,
+    amount: Decimal | None = Query(default=None, gt=0),
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> dict:
+    if pool is None:
+        raise HTTPException(503, GENERIC_ERROR_MESSAGE)
+    try:
+        account = await get_account(pool, account_id=account_id, user_id=user_id)
+        if account is None:
+            raise HTTPException(404, "Account not found")
+        role = None
+        if sub_ledger_id is not None:
+            ledger = next((row for row in await list_sub_ledgers(pool, account_id=account_id)
+                           if row["id"] == sub_ledger_id), None)
+            if ledger is None:
+                raise HTTPException(404, "Sub-ledger not found")
+            role = ledger["role"]
+        transaction = {
+            "account_id": account_id, "account_type": account["account_type"], "currency": account["currency"],
+            "txn_date": txn_date, "direction": direction, "sub_ledger_role": role, "amount": amount or Decimal("0"),
+        }
+        if kind is None:
+            return {"items": [], "has_plan": await has_plan_for_transaction(pool, user_id=user_id, transaction=transaction)}
+        items = await suggest_plan_entries(
+            pool, user_id=user_id, transaction=transaction, kind=kind,
+            category_id=category_id, loan_id=loan_id, amount=amount,
+        )
+        return {"items": items, "has_plan": bool(items)}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Could not suggest plan entries for a draft transaction")
+        raise HTTPException(500, GENERIC_ERROR_MESSAGE) from None
 
 
 class AllocationCreateItem(LoanLink):
