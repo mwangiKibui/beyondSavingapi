@@ -6,7 +6,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.services.payee_groups import ALLOWED_PAGE_SIZES, DEFAULT_PAGE_SIZE
 
@@ -17,7 +17,18 @@ class GroupStatement(BaseModel):
     account_nickname: str | None = None
 
 
+class GroupPlanAllocation(BaseModel):
+    id: UUID
+    amount: float
+    category_id: UUID | None = None
+    loan_id: UUID | None = None
+    kind: str
+    money_plan_entry_id: UUID | None = None
+    money_plan_id: UUID | None = None
+
+
 class GroupRow(BaseModel):
+    plan_allocations: list[GroupPlanAllocation] = Field(default_factory=list)
     money_plan_entry_id: UUID | None = None
     money_plan_id: UUID | None = None
     loan_id: UUID | None = None

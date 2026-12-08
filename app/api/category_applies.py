@@ -112,6 +112,7 @@ class AllocationChoiceRequest(LoanLink):
 
 
 class ApplyGroupRequest(AllocationChoiceRequest):
+    skip_plan_suggestion: bool = False
     # The group's rows, as listed; all must be the same payee and still
     # uncategorised.
     transaction_ids: list[UUID] = Field(min_length=1, max_length=5000)

@@ -169,3 +169,21 @@ async def test_nested_windows_are_allowed_but_identical_calendar_dates_conflict(
     assert duplicate.status_code == 409
     changed = await client.patch(f"/money-plans/{week['id']}", json={"ends_at": midnight(4).isoformat()})
     assert changed.status_code == 409
+
+
+async def test_batch_plan_entries_save_together_and_count_occurrences(planner):
+    client, _, _, _ = planner
+    plan = await create(client, midnight(1), midnight(32))
+    url = plan_url(plan)
+    rent = {"kind": "expense", "label": "Rent", "amount": "30000.00", "occurrences": 12}
+    invalid = {"kind": "expense", "label": "Fuel", "amount": "1000.00", "category_id": str(uuid4())}
+    rejected = await client.post(f"{url}/entries/batch", json=[rent, invalid])
+    assert rejected.status_code == 422, rejected.text
+    assert (await client.get(url)).json()["entries"] == []
+
+    saved = await client.post(f"{url}/entries/batch", json=[rent, {"kind": "expense", "label": "Fuel", "amount": "1000.00"}])
+    assert saved.status_code == 201, saved.text
+    assert [entry["occurrences"] for entry in saved.json()] == [12, 1]
+    detail = (await client.get(url)).json()
+    assert detail["summary"]["spending"] == "361000.00"
+    assert [entry["label"] for entry in detail["entries"]] == ["Rent", "Fuel"]

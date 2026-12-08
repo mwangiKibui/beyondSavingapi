@@ -136,9 +136,47 @@ async def has_plan_for_transaction(pool, *, user_id: UUID, transaction: dict) ->
     )
 
 
+async def suggest_upload_plan_entries(
+    conn, *, user_id: UUID, transactions: list[dict], kind: PlanEntryLinkKind,
+    category_id: UUID, loan_id: UUID | None,
+) -> dict[UUID, UUID]:
+    if kind not in _ENTRY_KIND:
+        return {}
+    eligible = [transaction for transaction in transactions if _compatible_transaction(transaction, kind)]
+    if not eligible:
+        return {}
+    entry_kind, entry_type = _ENTRY_KIND[kind]
+    rows = await conn.fetch(
+        f"""
+        SELECT t.id AS transaction_id, matched.id AS entry_id
+        FROM unnest($6::uuid[], $7::date[], $8::text[], $9::uuid[], $10::numeric[])
+            AS t(id, txn_date, currency, account_id, amount)
+        JOIN LATERAL (
+            SELECT e.id
+            FROM money_plan_entries e JOIN money_plans p ON p.id = e.plan_id
+            WHERE p.user_id = $1 AND p.status <> 'archived' AND p.currency = t.currency
+              AND t.txn_date BETWEEN {plan_start_day('p.')} AND {plan_end_day('p.')}
+              AND e.kind = $2 AND e.entry_type = $3 AND e.category_id = $4
+              AND ($5::uuid IS NULL OR e.loan_id IS NULL OR e.loan_id = $5)
+            ORDER BY {plan_end_day('p.')} - {plan_start_day('p.')},
+                     (e.loan_id = $5) DESC NULLS LAST, (e.account_id = t.account_id) DESC NULLS LAST,
+                     ABS(e.amount - t.amount), ABS(e.expected_date - t.txn_date) NULLS LAST,
+                     p.starts_at DESC, e.id
+            LIMIT 1
+        ) matched ON true
+        """,
+        user_id, entry_kind, entry_type, category_id, loan_id,
+        [row["id"] for row in eligible], [row["txn_date"] for row in eligible],
+        [row["currency"] for row in eligible], [row["account_id"] for row in eligible],
+        [row["amount"] - row["allocated"] for row in eligible],
+    )
+    return {row["transaction_id"]: row["entry_id"] for row in rows}
+
+
 async def suggest_plan_entries(
     pool, *, user_id: UUID, transaction: dict, kind: PlanEntryLinkKind,
     category_id: UUID | None, loan_id: UUID | None, amount: Decimal | None,
+    prefer_shorter_window: bool = False,
 ) -> list[dict]:
     open_plans = await open_plan_suggestions(pool, user_id=user_id, transaction=transaction) if category_id is None else []
     if kind not in _ENTRY_KIND or not _compatible_transaction(transaction, kind):
@@ -153,13 +191,14 @@ async def suggest_plan_entries(
           AND e.kind = $4 AND e.entry_type = $5
           AND ($7::uuid IS NULL OR e.category_id = $7)
           AND ($6::uuid IS NULL OR e.loan_id IS NULL OR e.loan_id = $6)
-        ORDER BY (e.loan_id = $6) DESC NULLS LAST,
+        ORDER BY CASE WHEN $10 THEN {plan_end_day('p.')} - {plan_start_day('p.')} END,
+                 (e.loan_id = $6) DESC NULLS LAST,
                  (e.account_id = $8) DESC NULLS LAST,
                  ABS(e.amount - $9) <= GREATEST(e.amount, $9) / 10 DESC,
                  ABS(e.amount - $9), ABS(e.expected_date - $3::date) NULLS LAST, p.starts_at DESC, e.id
         LIMIT 20
         """,
         user_id, transaction["currency"], transaction["txn_date"], entry_kind, entry_type,
-        loan_id, category_id, transaction["account_id"], amount if amount is not None else transaction["amount"],
+        loan_id, category_id, transaction["account_id"], amount if amount is not None else transaction["amount"], prefer_shorter_window,
     )
     return [dict(row) for row in rows] + open_plans

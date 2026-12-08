@@ -14,6 +14,7 @@ from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.security import get_current_user_id
 from app.repositories.money_plans import (
     InvalidCopySelectionError,
+    add_money_plan_entries,
     add_money_plan_entry,
     create_money_plan,
     delete_money_plan,
@@ -174,6 +175,7 @@ class CreateMoneyPlanEntryRequest(EntryDetails):
     entry_type: EntryType = "general"
     label: EntryLabel
     amount: EntryAmount | None = None
+    occurrences: Annotated[int, Field(ge=1, le=3660)] = 1
     category_id: UUID | None = None
     expected_date: date | None = None
     note: str | None = None
@@ -193,6 +195,7 @@ class UpdateMoneyPlanEntryRequest(EntryDetails):
     entry_type: EntryType | None = None
     label: EntryLabel | None = None
     amount: EntryAmount | None = None
+    occurrences: Annotated[int, Field(ge=1, le=3660)] | None = None
     category_id: UUID | None = None
     expected_date: date | None = None
     note: str | None = None
@@ -201,7 +204,7 @@ class UpdateMoneyPlanEntryRequest(EntryDetails):
     def check_changes(self) -> "UpdateMoneyPlanEntryRequest":
         if not self.model_fields_set:
             raise ValueError("Provide at least one field to update")
-        for name in self.model_fields_set & {"kind", "entry_type", "label", "amount"}:
+        for name in self.model_fields_set & {"kind", "entry_type", "label", "amount", "occurrences"}:
             if getattr(self, name) is None:
                 raise ValueError(f"{name} cannot be null")
         return self
@@ -214,6 +217,7 @@ class MoneyPlanEntryResponse(EntryDetails):
     entry_type: str
     label: str
     amount: Decimal
+    occurrences: int = 1
     category_id: UUID | None
     expected_date: date | None
     note: str | None
@@ -441,6 +445,34 @@ async def add_money_plan_entry_endpoint(
         raise HTTPException(status_code=409, detail="Only draft plans can have entries added")
     _check_entry_fields(entry)
     return entry
+
+
+
+@router.post(
+    "/money-plans/{plan_id}/entries/batch",
+    response_model=list[MoneyPlanEntryResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_money_plan_entries_endpoint(
+    plan_id: UUID,
+    payload: Annotated[list[CreateMoneyPlanEntryRequest], Body(min_length=1)],
+    user_id: UUID = Depends(get_current_user_id),
+    pool: asyncpg.Pool | None = Depends(get_pool),
+) -> list[dict]:
+    _require_pool(pool)
+    try:
+        entries = await add_money_plan_entries(
+            pool, user_id=user_id, plan_id=plan_id,
+            entries=[entry.model_dump(exclude_unset=True) for entry in payload],
+        )
+    except Exception:
+        logger.exception("Unexpected error adding entries to money plan %s", plan_id)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE) from None
+    if isinstance(entries, str):
+        _check_entry_target(entries)
+        _check_entry_fields(entries)
+        raise HTTPException(status_code=500, detail=GENERIC_ERROR_MESSAGE)
+    return entries
 
 
 _ENTRY_URL = "/money-plans/{plan_id}/entries/{entry_id}"

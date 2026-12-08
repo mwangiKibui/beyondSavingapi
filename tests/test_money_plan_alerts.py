@@ -38,15 +38,15 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
                 VALUES ($1,'expense','Groceries',1000,$2), ($1,'expense','Transport',1000,$3)
             """, plan, category, unselected)
 
-            async def spend(amount, category_id=category):
+            async def spend(amount, category_id=category, *, direction="out", import_id=None):
                 await pool.execute("""
                     WITH tx AS (
-                        INSERT INTO transactions(account_id,amount,direction,currency,txn_date)
-                        VALUES ($1,$3,'out','KES',(now() AT TIME ZONE 'Africa/Nairobi')::date) RETURNING id
+                        INSERT INTO transactions(account_id,amount,direction,currency,txn_date,import_id)
+                        VALUES ($1,$3,$4,'KES',(now() AT TIME ZONE 'Africa/Nairobi')::date,$5) RETURNING id
                     )
                     INSERT INTO allocations(transaction_id,category_id,amount,currency,original_amount,original_currency)
                     SELECT id,$2,$3,'KES',$3,'KES' FROM tx
-                """, account, category_id, amount)
+                """, account, category_id, amount, direction, import_id)
 
             async def notifications():
                 return await pool.fetch(
@@ -112,12 +112,53 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
             alerts = await notifications()
             assert len(alerts) == 3
             assert alerts[-1]["body"] == "Over Groceries: KES 1,025.00 of KES 1,000.00"
+            await spend(50, direction="in")
+            await evaluate_plan_alerts(pool)
+            await evaluate_plan_alerts(pool)
+            alerts = await notifications()
+            assert len(alerts) == 4
+            assert alerts[-1]["state"] is None
+            assert "back within plan" in alerts[-1]["body"]
+
+            import_id = await pool.fetchval("""
+                INSERT INTO statement_imports(account_id,file_name,storage_key,status)
+                VALUES($1,'Test alert upload','test-alert-upload','parsed') RETURNING id
+            """, account)
+            upload_plan = await pool.fetchval("""
+                INSERT INTO money_plans(user_id,name,period,starts_at,ends_at,alert_category_ids,alert_level_templates)
+                VALUES($1, 'Upload budget', 'custom', now() - interval '15 days', now() + interval '15 days',
+                       ARRAY[$2::uuid,$3::uuid], '{"app":{"80":"{category} is at {spent} of {cap}"}}') RETURNING id
+            """, user, category, unselected)
+            await pool.execute("""
+                INSERT INTO money_plan_entries(plan_id,kind,label,amount,category_id,occurrences)
+                VALUES ($1,'expense','Groceries',750,$2,2), ($1,'expense','Transport',1000,$3,2)
+            """, upload_plan, category, unselected)
+            await spend(500, import_id=import_id)
+            await spend(500, unselected, import_id=import_id)
+            await evaluate_plan_alerts(pool)
+            assert len(await notifications()) == 4
+            assert await pool.fetchval(
+                "SELECT over_cap FROM money_plan_alert_levels WHERE plan_id=$1 AND scope_key=$2",
+                plan, str(category),
+            ) is False
+            await pool.execute("UPDATE statement_imports SET reviewed_at=now() WHERE id=$1", import_id)
+            await evaluate_plan_alerts(pool)
+            upload_alert, = await pool.fetch(
+                "SELECT body FROM notifications WHERE money_plan_id=$1", upload_plan,
+            )
+            assert "Groceries is at KES 1,475.00 of KES 1,500.00" in upload_alert["body"]
+            assert "Transport is at KES 1,700.00 of KES 2,000.00" in upload_alert["body"]
+            assert len(await notifications()) == 4
+            assert await pool.fetchval(
+                "SELECT over_cap FROM money_plan_alert_levels WHERE plan_id=$1 AND scope_key=$2",
+                plan, str(category),
+            ) is True
             await update_money_plan(pool, user_id=user, plan_id=plan, changes={
                 "alert_templates": {"sms": "{expenses}", "email": "{plan}"},
             })
             await spend(100)
             await evaluate_plan_alerts(pool)
-            assert len(await notifications()) == 3
+            assert len(await notifications()) == 4
         finally:
             await pool.execute("""
                 DELETE FROM allocations WHERE transaction_id IN (

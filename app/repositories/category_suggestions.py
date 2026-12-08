@@ -63,7 +63,7 @@ async def get_import_rows(
                t.account_id, t.handled_as, t.handled_reason, t.handling_dismissed, t.handling_accepted_at,
                t.sub_ledger_id, sl.name AS sub_ledger_name, sl.role AS sub_ledger_role,
                t.import_id, si.file_name, si.created_at AS import_created_at, acct.nickname AS account_nickname, acct.account_type,
-               alloc.apply_id, COALESCE(alloc.applied_here, false) AS applied_here,
+               alloc.plan_allocations, alloc.apply_id, COALESCE(alloc.applied_here, false) AS applied_here,
                pair.id AS paired_transaction_id, pair.txn_date AS paired_txn_date,
                pair.account_nickname AS paired_account_nickname,
                COALESCE(alloc.total, 0) AS allocated,
@@ -74,6 +74,13 @@ async def get_import_rows(
         FROM transactions t
         LEFT JOIN LATERAL (
             SELECT SUM(al.original_amount) AS total,
+                   jsonb_agg(jsonb_build_object(
+                       'id', al.id, 'amount', al.original_amount, 'category_id', al.category_id,
+                       'category_type', category.type, 'category_entry_type', category.entry_type,
+                       'loan_id', al.loan_id, 'loan_role', al.loan_role, 'transfer_reason_id', al.transfer_reason_id,
+                       'has_other_side', al.source_account_id IS NOT NULL OR al.source_sub_ledger_id IS NOT NULL,
+                       'money_plan_entry_id', al.money_plan_entry_id, 'money_plan_id', al.money_plan_id
+                   ) ORDER BY al.created_at, al.id) AS plan_allocations,
                    CASE WHEN COUNT(*) = COUNT(al.category_id) AND COUNT(DISTINCT al.category_id) = 1
                         THEN MIN(al.category_id::text)::uuid END AS category_id,
                    CASE WHEN COUNT(al.loan_id) = COUNT(*) AND COUNT(DISTINCT al.loan_id) = 1
@@ -105,6 +112,7 @@ async def get_import_rows(
                    -- ab-288: the user's own words for the row.
                    MIN(al.note) FILTER (WHERE al.note <> '') AS note
             FROM allocations al
+            LEFT JOIN categories category ON category.id = al.category_id
             LEFT JOIN category_applies ca ON ca.id = al.apply_id
             LEFT JOIN transfer_reasons tr ON tr.id = al.transfer_reason_id
             LEFT JOIN sub_ledgers dest_sl ON dest_sl.id = al.source_sub_ledger_id

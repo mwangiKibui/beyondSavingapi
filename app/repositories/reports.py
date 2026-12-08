@@ -490,8 +490,8 @@ async def get_budget_plans_report(
               AND ($3::date IS NULL OR {plan_start_day()} <= $3)
         ), planned AS (
             SELECT e.plan_id,
-                   SUM(e.amount) FILTER (WHERE e.kind = 'income') AS money_in,
-                   SUM(e.amount) FILTER (WHERE e.kind = 'expense') AS money_out
+                   SUM(e.amount * e.occurrences) FILTER (WHERE e.kind = 'income') AS money_in,
+                   SUM(e.amount * e.occurrences) FILTER (WHERE e.kind = 'expense') AS money_out
             FROM plans p JOIN money_plan_entries e ON e.plan_id = p.id
             GROUP BY e.plan_id
         ), actual AS (
