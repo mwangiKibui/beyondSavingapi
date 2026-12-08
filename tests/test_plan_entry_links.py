@@ -1,6 +1,9 @@
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+
+from app.repositories.reports import ReportFilters, _group_by_transaction, fetch_report_rows
+from app.services.money_plan_actuals import plan_actuals
 
 from tests.test_loan_allocation_links import loan_client, payment  # noqa: F401
 
@@ -54,10 +57,10 @@ async def test_suggestions_scope_owner_dates_currency_and_rank_amount(loan_clien
     assert draft.status_code == 200, draft.text
     assert [item["id"] for item in draft.json()["items"]] == [far]
     items = result.json()["items"]
-    assert [item["id"] for item in items] == [near, far]
+    assert [item["id"] for item in items if item["entry_type"] != "plan"] == [near, far]
     assert items[0]["plan_name"] == "Plan A"
-    assert (await client.get(f"/transactions/{transaction}/plan-entry-suggestions",
-                             params={"kind": "income"})).json()["items"] == []
+    incoming = await client.get(f"/transactions/{transaction}/plan-entry-suggestions", params={"kind": "income"})
+    assert all(item["entry_type"] == "plan" for item in incoming.json()["items"])
     assert (await client.get(f"/transactions/{uuid4()}/plan-entry-suggestions",
                              params={"kind": "expense"})).status_code == 404
 
@@ -142,3 +145,39 @@ async def test_handled_category_accepts_and_keeps_a_link(loan_client):  # noqa: 
     assert kept.json()["money_plan_entry_id"] == entry
     cleared = await client.put(path, json={"category_id": category, "money_plan_entry_id": None})
     assert cleared.json()["money_plan_entry_id"] is None
+
+
+async def test_no_allocation_can_link_to_an_open_plan(loan_client):  # noqa: F811
+    client, conn, owner, _, cash, _ = loan_client
+    transaction = await payment(conn, cash)
+    entry_id = await plan_entry(conn, owner)
+    plan_id = str(await conn.fetchval("SELECT plan_id FROM money_plan_entries WHERE id=$1", entry_id))
+    await conn.execute("DELETE FROM money_plan_entries WHERE id=$1", entry_id)
+    route = f"/transactions/{transaction}"
+    result = await client.get(route + "/plan-entry-suggestions", params={"kind": "none"})
+    assert [(item["id"], item["entry_type"]) for item in result.json()["items"]] == [(plan_id, "plan")]
+
+    saved = await client.put(route + "/allocation", json={"kind": "none", "money_plan_id": plan_id})
+    assert saved.status_code == 200, saved.text
+    allocation = saved.json()["allocations"][0]
+    assert allocation["money_plan_id"] == plan_id and allocation["money_plan_entry_id"] is None
+    assert allocation["category_id"] is None
+
+    rows = await fetch_report_rows(conn, ReportFilters(user_id=owner, currency="KES", account_id=cash))
+    actual, entries = plan_actuals(_group_by_transaction(rows), [], plan_id=UUID(plan_id))
+    assert float(actual["spending"]) == float(allocation["original_amount"])
+    assert not entries
+    other, _ = plan_actuals(_group_by_transaction(rows), [], plan_id=uuid4())
+    assert not other["spending"]
+    response = await client.patch(route + "/allocations/" + allocation["id"], json={"money_plan_id": None})
+    assert response.status_code == 200, response.text
+    assert response.json()["allocations"][0]["money_plan_id"] is None
+
+    category = await conn.fetchval(
+        "INSERT INTO categories (user_id, name, type) VALUES ($1, 'Open plan filter', 'expense') RETURNING id",
+        owner,
+    )
+    filtered = await client.get(route + "/plan-entry-suggestions", params={"kind": "expense", "category_id": str(category)})
+    assert filtered.json()["items"] == []
+    rejected = await client.put(route + "/allocation", json={"category_id": str(category), "money_plan_id": plan_id})
+    assert rejected.status_code == 422

@@ -181,7 +181,7 @@ async def get_allocations(pool: asyncpg.Pool, *, transaction_id: UUID) -> list[d
     """
     rows = await pool.fetch(
         """
-        SELECT al.id, al.loan_id, al.money_plan_entry_id,
+        SELECT al.id, al.loan_id, al.money_plan_entry_id, al.money_plan_id,
                COALESCE(al.loan_role, CASE WHEN t.direction = 'in' AND t.handled_as = 'loan'
                     AND al.category_id IS NULL AND al.transfer_reason_id IS NULL THEN 'payout' END) AS loan_role,
                COALESCE(al.loan_role IN ('payout','overdraft_repayment'), false) AS excluded_from_income_and_spending,
@@ -223,6 +223,7 @@ async def insert_allocations(
     loan_ids: list[UUID | None] | None = None,
     loan_roles: list[str | None] | None = None,
     money_plan_entry_ids: list[UUID | None] | None = None,
+    money_plan_ids: list[UUID | None] | None = None,
 ) -> None:
     """Creates one or more allocation splits for a transaction (ab-57) -
     each a full row (category_id nullable per ab-124 for a "reconciled, no
@@ -245,14 +246,14 @@ async def insert_allocations(
         INSERT INTO allocations (
             transaction_id, category_id, transfer_reason_id, source_account_id,
             source_sub_ledger_id, source_description, original_amount, original_currency,
-            amount, currency, note, loan_id, loan_role, money_plan_entry_id
+            amount, currency, note, loan_id, loan_role, money_plan_entry_id, money_plan_id
         )
         SELECT $1, category_id, transfer_reason_id, source_account_id, source_sub_ledger_id,
-               source_description, amount, $8, amount, $8, note, loan_id, loan_role, money_plan_entry_id
+               source_description, amount, $8, amount, $8, note, loan_id, loan_role, money_plan_entry_id, money_plan_id
         FROM UNNEST($2::uuid[], $3::uuid[], $4::uuid[], $5::uuid[], $6::text[], $7::numeric[], $9::text[],
-                    $10::uuid[], $11::text[], $12::uuid[])
+                    $10::uuid[], $11::text[], $12::uuid[], $13::uuid[])
             AS t(category_id, transfer_reason_id, source_account_id, source_sub_ledger_id,
-                 source_description, amount, note, loan_id, loan_role, money_plan_entry_id)
+                 source_description, amount, note, loan_id, loan_role, money_plan_entry_id, money_plan_id)
         """,
         transaction_id,
         category_ids,
@@ -262,7 +263,7 @@ async def insert_allocations(
         source_descriptions,
         amounts,
         currency,
-        notes, loan_ids, loan_roles, money_plan_entry_ids,
+        notes, loan_ids, loan_roles, money_plan_entry_ids, money_plan_ids,
     )
 
 
@@ -276,6 +277,7 @@ async def update_allocation(
     note: str | None,
     change_loan: bool = False, loan_id: UUID | None = None, loan_role: str | None = None,
     change_plan_entry: bool = False, money_plan_entry_id: UUID | None = None,
+    change_plan: bool = False, money_plan_id: UUID | None = None,
 ) -> None:
     """Overwrites one split's category, amount, and note (ab-155) with the
     caller's already-merged values - a field the request didn't send is
@@ -292,14 +294,15 @@ async def update_allocation(
         UPDATE allocations
         SET category_id = $3, original_amount = $4, amount = $4, note = $5, apply_id = NULL,
             loan_id = CASE WHEN $6 THEN $7 ELSE loan_id END, loan_role = CASE WHEN $6 THEN $8 ELSE loan_role END,
-            money_plan_entry_id = CASE WHEN $9 THEN $10 ELSE money_plan_entry_id END
+            money_plan_entry_id = CASE WHEN $9 THEN $10 ELSE money_plan_entry_id END,
+            money_plan_id = CASE WHEN $11 THEN $12 ELSE money_plan_id END
         WHERE id = $1 AND transaction_id = $2
         """,
         allocation_id,
         transaction_id,
         category_id,
         amount,
-        note, change_loan, loan_id, loan_role, change_plan_entry, money_plan_entry_id,
+        note, change_loan, loan_id, loan_role, change_plan_entry, money_plan_entry_id, change_plan, money_plan_id,
     )
 
 

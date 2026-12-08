@@ -7,7 +7,7 @@ from app.services.money_plan_status import plan_end_day, plan_start_day
 from app.services.row_kind import is_debt_ledger
 from app.services.sub_ledger_roles import SAVING_ROLES
 
-PlanEntryLinkKind = Literal["expense", "income", "saving", "loan_repayment", "refund"]
+PlanEntryLinkKind = Literal["expense", "income", "saving", "loan_repayment", "refund", "none", "transfer", "borrowed"]
 
 _ENTRY_KIND = {
     "expense": ("expense", "general"),
@@ -81,6 +81,46 @@ async def validate_plan_entry_link(
         raise AllocationRejected(422, "The plan entry must cover the transaction date and currency.")
 
 
+_NO_PLAN_CATEGORIES = """NOT EXISTS (
+    SELECT 1 FROM money_plan_entries e WHERE e.plan_id = p.id AND e.category_id IS NOT NULL
+)"""
+
+
+async def validate_open_plan_link(
+    conn, *, user_id: UUID, plan_id: UUID, transactions: list[dict], category_id: UUID | None,
+) -> None:
+    plan = await conn.fetchrow(
+        f"""
+        SELECT p.currency, {_PLAN_DATES}
+        FROM money_plans p WHERE p.id = $1 AND p.user_id = $2 AND p.status <> 'archived'
+          AND {_NO_PLAN_CATEGORIES}
+        FOR SHARE OF p
+        """,
+        plan_id, user_id,
+    )
+    if category_id is not None or plan is None or any(
+        is_debt_ledger(row) or row["currency"] != plan["currency"]
+        or not plan["first_day"] <= row["txn_date"] <= plan["last_day"] for row in transactions
+    ):
+        raise AllocationRejected(422, "Choose a plan without categories that covers this transaction date and currency.")
+
+
+async def open_plan_suggestions(pool, *, user_id: UUID, transaction: dict) -> list[dict]:
+    if is_debt_ledger(transaction):
+        return []
+    rows = await pool.fetch(
+        f"""
+        SELECT p.id, p.id AS plan_id, p.name AS plan_name, p.name AS label,
+               p.starts_at, p.ends_at, p.currency, 'plan' AS entry_type
+        FROM money_plans p WHERE p.user_id = $1 AND p.status <> 'archived' AND p.currency = $2
+          AND $3::date BETWEEN {plan_start_day('p.')} AND {plan_end_day('p.')}
+          AND {_NO_PLAN_CATEGORIES}
+        ORDER BY p.starts_at DESC, p.id LIMIT 20
+        """, user_id, transaction["currency"], transaction["txn_date"],
+    )
+    return [dict(row) for row in rows]
+
+
 async def has_plan_for_transaction(pool, *, user_id: UUID, transaction: dict) -> bool:
     if is_debt_ledger(transaction):
         return False
@@ -100,8 +140,9 @@ async def suggest_plan_entries(
     pool, *, user_id: UUID, transaction: dict, kind: PlanEntryLinkKind,
     category_id: UUID | None, loan_id: UUID | None, amount: Decimal | None,
 ) -> list[dict]:
-    if not _compatible_transaction(transaction, kind):
-        return []
+    open_plans = await open_plan_suggestions(pool, user_id=user_id, transaction=transaction) if category_id is None else []
+    if kind not in _ENTRY_KIND or not _compatible_transaction(transaction, kind):
+        return open_plans
     entry_kind, entry_type = _ENTRY_KIND[kind]
     rows = await pool.fetch(
         f"""
@@ -121,4 +162,4 @@ async def suggest_plan_entries(
         user_id, transaction["currency"], transaction["txn_date"], entry_kind, entry_type,
         loan_id, category_id, transaction["account_id"], amount if amount is not None else transaction["amount"],
     )
-    return [dict(row) for row in rows]
+    return [dict(row) for row in rows] + open_plans

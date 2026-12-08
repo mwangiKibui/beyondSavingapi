@@ -54,6 +54,7 @@ class AllocationChoiceRequest(LoanLink):
     """What the rows are filed as - shared by a review group and by editing
     one transaction (ab-340, PUT /transactions/{id}/allocation)."""
     money_plan_entry_id: UUID | None = None
+    money_plan_id: UUID | None = None
     # Exactly one of these four (checked by check_choice).
     category_id: UUID | None = None
     new_category_name: str | None = None
@@ -170,6 +171,7 @@ class ApplyRequest(BaseModel):
 
 class AppliedGroup(LoanLink):
     money_plan_entry_id: UUID | None = None
+    money_plan_id: UUID | None = None
     apply_id: UUID
     group_key: str
     # A category, or for a Funds transfer (ab-285) a transfer reason.

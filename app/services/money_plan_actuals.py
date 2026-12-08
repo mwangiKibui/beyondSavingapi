@@ -43,7 +43,7 @@ def _saving_account(row: dict) -> UUID | None:
 
 
 def plan_actuals(
-    transactions: dict[UUID, list[dict]], entries,
+    transactions: dict[UUID, list[dict]], entries, *, plan_id: UUID | None = None,
 ) -> tuple[dict[str, Decimal], dict[UUID, Decimal]]:
     totals = dict.fromkeys(_BUCKETS.values(), ZERO)
     by_key = defaultdict(list)
@@ -60,7 +60,12 @@ def plan_actuals(
     for transaction_rows in transactions.values():
         # The report query filters the transaction's currency, even when an
         # allocation has been converted to a different budget currency.
-        rows = [{**row, "alloc_amount": row["original_amount"]} for row in transaction_rows]
+        rows = [
+            {**row, "alloc_amount": row["original_amount"]} for row in transaction_rows
+            if row.get("money_plan_id") in (None, plan_id)
+        ]
+        if not rows:
+            continue
         totals["savings"] += transaction_saving(rows)
         for row in rows:
             if row["allocation_id"] is None:
@@ -86,6 +91,8 @@ def plan_actuals(
                 continue
             if bucket != "savings":
                 totals[bucket] += amount
+            if row.get("money_plan_id") is not None:
+                continue
             explicit_id = row.get("money_plan_entry_id")
             if explicit_id is not None:
                 if entry_buckets.get(explicit_id) == bucket:

@@ -19,6 +19,7 @@ class GroupStatement(BaseModel):
 
 class GroupRow(BaseModel):
     money_plan_entry_id: UUID | None = None
+    money_plan_id: UUID | None = None
     loan_id: UUID | None = None
     loan_role: str | None = None
     transaction_id: UUID
@@ -83,6 +84,7 @@ class GroupSuggestion(BaseModel):
 
 class PayeeGroup(BaseModel):
     money_plan_entry_id: UUID | None = None
+    money_plan_id: UUID | None = None
     loan_id: UUID | None = None
     loan_role: str | None = None
     # Opaque; names, numbers and references never appear in it.

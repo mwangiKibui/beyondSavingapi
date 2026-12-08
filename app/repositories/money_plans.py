@@ -372,7 +372,7 @@ async def get_money_plan(
             report_rows = await fetch_report_rows(conn, ReportFilters(
                 user_id=user_id, currency=plan["currency"], from_date=plan["first_day"], to_date=plan["last_day"],
             ))
-            actual, entry_actuals = plan_actuals(_group_by_transaction(report_rows), rows)
+            actual, entry_actuals = plan_actuals(_group_by_transaction(report_rows), rows, plan_id=plan_id)
             actual_details = {"actual": actual, "entry_actuals": entry_actuals}
         if plan["status"] == "closed" and not for_report:
             unallocated = await conn.fetchrow("""
