@@ -13,6 +13,7 @@ resource "digitalocean_uptime_check" "test" {
   name     = "Centrail test ${each.key}"
   target   = "https://test.centrail.online/${each.key == "login" ? "login" : "api/backend/ready"}"
   type     = "https"
+  regions  = ["eu_west"]
   enabled  = true
 }
 
