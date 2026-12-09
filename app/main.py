@@ -173,3 +173,12 @@ async def health():
         "storage": storage_status,
         "db": db_status,
     }
+
+
+@app.get("/ready")
+async def readiness():
+    result = await health()
+    ready = all(result[service] == "ok" for service in ("db", "redis", "storage"))
+    if not ready:
+        result["status"] = "degraded"
+    return JSONResponse(result, status_code=200 if ready else 503, headers={"Cache-Control": "no-store"})

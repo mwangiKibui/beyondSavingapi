@@ -55,3 +55,9 @@ The public hostname is test.centrail.online. The dev firewall accepts IPv4 HTTP 
 The test database uses postgres:16-alpine on the same Droplet. Its Docker network alias is postgres and its persistent volume is centrail-test-postgres. Apply the migrations from the database repository before starting the API and worker on a new host.
 
 The test queue uses redis:7-alpine on the Droplet with the network alias redis, append-only persistence in the centrail-test-redis volume and a password in /etc/centrail/redis.conf. Its client URL is in test.env. Only the reverse proxy publishes public ports. To verify the deployment, open /login and check /api/backend/health over HTTPS. The db, redis and storage fields should each report ok.
+
+## External uptime monitoring
+
+The dev Terraform stack supports independent public HTTPS checks for the login page and API readiness. Set `test_uptime_targets` to the approved subset of `["login", "api"]` in the dev stack's tfvars. Review the Terraform plan before applying. Deploy the readiness endpoint first. DigitalOcean probes from outside the Droplet and alerts kkibui@centrail.online after five minutes down.
+
+Use `curl -fsS https://test.centrail.online/api/backend/ready` to check the same database, Redis and Spaces signals locally. The endpoint returns HTTP 503 when any dependency is unreachable. Inspect the JSON response and the API logs to identify the failing dependency. For a login-only failure check the frontend and Caddy. Use the DigitalOcean Uptime dashboard to verify external observations.
