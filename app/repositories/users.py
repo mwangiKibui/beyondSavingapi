@@ -81,6 +81,8 @@ async def get_user_by_id(pool: asyncpg.Pool, user_id: UUID) -> dict | None:
     row = await pool.fetchrow(
         f"""
         SELECT id, email, first_name, last_name, default_currency, near_threshold, created_at, role, session_version,
+               NULLIF(COALESCE(profile_picture_override, (SELECT picture_url FROM user_identities
+                   WHERE user_id = users.id AND provider = 'google' AND unlinked_at IS NULL)), '') AS picture_url,
                {_VERIFICATION_FIELDS},
                EXISTS (
                    SELECT 1 FROM legal_documents document
@@ -140,7 +142,7 @@ async def list_users(
 
 
 async def update_user_profile(
-    pool: asyncpg.Pool, *, user_id: UUID, first_name: str, last_name: str, email: str
+    pool: asyncpg.Pool, *, user_id: UUID, first_name: str, last_name: str, email: str, default_currency: str | None = None
 ) -> dict | None:
     try:
         async with pool.acquire() as conn, conn.transaction():
@@ -151,7 +153,7 @@ async def update_user_profile(
             row = await conn.fetchrow(
                 f"""
                 UPDATE users
-                SET first_name = $1, last_name = $2, email = $3, updated_at = now(),
+                SET first_name = $1, last_name = $2, email = $3, default_currency = COALESCE($6, default_currency), updated_at = now(),
                     email_verified_at = CASE WHEN $5 THEN NULL ELSE email_verified_at END,
                     verification_required_from = CASE WHEN $5 THEN now() + interval '7 days'
                                                       ELSE verification_required_from END
@@ -159,7 +161,7 @@ async def update_user_profile(
                 RETURNING id, email, first_name, last_name, default_currency, near_threshold, created_at, role,
                           {_VERIFICATION_FIELDS}
                 """,
-                first_name, last_name, email, user_id, changed,
+                first_name, last_name, email, user_id, changed, default_currency,
             )
             if changed:
                 await conn.execute(
@@ -217,3 +219,7 @@ async def update_user_preferences(
 
 async def bump_session_version(pool: asyncpg.Pool, user_id: UUID) -> None:
     await pool.execute("UPDATE users SET session_version = session_version + 1 WHERE id = $1", user_id)
+
+
+async def save_profile_picture(pool: asyncpg.Pool, user_id: UUID, picture: str) -> None:
+    await pool.execute("UPDATE users SET profile_picture_override=$2, updated_at=now() WHERE id=$1", user_id, picture)

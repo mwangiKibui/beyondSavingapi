@@ -23,6 +23,7 @@ from app.repositories.statement_imports import (
     set_sub_ledger_opening_balances,
     wait_for_lender_layout,
 )
+from app.services.message_deliveries import watch_message_deliveries
 from app.services.money_plan_alerts import watch_plan_alerts
 from app.services.money_plan_repeats import watch_plan_repeats
 from app.repositories.notifications import notify_admins_layout_waiting, notify_statement_ready
@@ -494,7 +495,7 @@ async def run_worker(pool: asyncpg.Pool) -> None:
 async def main() -> None:
     settings = get_settings()
     pool = await asyncpg.create_pool(settings.database_url)
-    watchers = [asyncio.create_task(watch(pool)) for watch in (watch_plan_alerts, watch_plan_repeats)]
+    watchers = [asyncio.create_task(watch(pool)) for watch in (watch_plan_alerts, watch_plan_repeats, watch_message_deliveries)]
     try:
         await run_worker(pool)
     finally:

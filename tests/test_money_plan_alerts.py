@@ -16,9 +16,9 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
         pytest.skip("Set LOANS_TEST_DATABASE_URL to a migrated PostgreSQL database")
     async with asyncpg.create_pool(dsn, min_size=1, max_size=2) as pool:
         user = await pool.fetchval("""
-            INSERT INTO users (email, first_name, last_name, password_hash)
-            VALUES ($1, 'Alert', 'Test', 'unusable') RETURNING id
-        """, f"alerts-{uuid4()}@example.com")
+            INSERT INTO users (email, first_name, last_name, password_hash, phone_e164, phone_verified_at, sms_opt_in_at)
+            VALUES ($1, 'Alert', 'Test', 'unusable', $2, now(), now()) RETURNING id
+        """, f"alerts-{uuid4()}@example.com", f"+2547{uuid4().int % 100000000:08d}")
         try:
             plan = await pool.fetchval("""
                 INSERT INTO money_plans(user_id,name,period,starts_at,ends_at)
@@ -55,6 +55,13 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
                     user, plan,
                 )
 
+            async def deliveries():
+                return await pool.fetch("""
+                    SELECT d.channel, d.body FROM message_deliveries d
+                    JOIN notifications n ON n.id = d.notification_id
+                    WHERE n.money_plan_id = $1 ORDER BY n.created_at, d.channel
+                """, plan)
+
             await spend(700)
             await evaluate_plan_alerts(pool)
             assert not await notifications()
@@ -73,6 +80,10 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
             assert len(alerts) == 1 and alerts[0]["state"] == "near"
             assert "Groceries: KES 750.00 of 1000.00" in alerts[0]["body"]
             assert alerts[0]["body"] == "Test plan — Groceries: KES 750.00 of 1000.00"
+            assert [tuple(row) for row in await deliveries()] == [
+                ("email", "Test plan"),
+                ("sms", "Groceries: KES 750.00 of 1000.00"),
+            ]
             assert await pool.fetchval("SELECT alert_category_ids FROM money_plans WHERE id=$1", plan) == [category]
             assert await pool.fetchval("SELECT alert_templates ->> 'email' FROM money_plans WHERE id=$1", plan) == "{plan}"
             legacy_detail = await get_money_plan(pool, user_id=user, plan_id=plan)
@@ -159,7 +170,9 @@ async def test_plan_threshold_alerts_group_crossings_and_survive_worker_retry():
             })
             await spend(100)
             await evaluate_plan_alerts(pool)
-            assert len(await notifications()) == 4
+            await evaluate_plan_alerts(pool)
+            assert len(await notifications()) == 5
+            assert len(await deliveries()) == 4
         finally:
             await pool.execute("""
                 DELETE FROM allocations WHERE transaction_id IN (

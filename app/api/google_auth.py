@@ -127,7 +127,7 @@ async def _sign_in(
         return _frontend(settings, "/login?error=use_password")
 
     if linked is not None:
-        if not await mark_linked_login(pool, profile.sub, linked["id"], linked["session_version"]):
+        if not await mark_linked_login(pool, profile.sub, linked["id"], linked["session_version"], profile.picture):
             raise OAuthFailure("linked_account_changed")
         session = encode_session(linked["id"], linked["session_version"], method="google")
         response = _frontend(settings, authorization.next_path)

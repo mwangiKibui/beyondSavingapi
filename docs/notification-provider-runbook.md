@@ -1,6 +1,6 @@
 # Notification provider setup
 
-Use separate development and production resources. Keep provider secrets in the dev API `.env` or the production service's secret environment. The local app can continue using Mailpit for ordinary development. This runbook verifies one test message per channel before wiring automated Planner notifications.
+Use separate development and production resources. Keep provider secrets in the dev API `.env` or the production service's secret environment. The local app can continue using Mailpit for ordinary development. This runbook verifies each provider independently of the Planner worker.
 
 ## Postmark email
 
@@ -33,4 +33,6 @@ Use separate development and production resources. Keep provider secrets in the 
 | Browser push | Dev test notification displayed on the opted-in browser |
 | Callbacks | Reachable HTTPS receivers and verified provider test events |
 
-The current setup tools send test messages only. Callback receivers, publishing the app's production push integration and automated Planner delivery require their application flows and a deployed API before provider callbacks can be enabled.
+The worker sends selected spending-threshold alerts by SMS or email. SMS requires a verified number and consent, and email requires a verified address. Check the assigned pricing plan’s monthly allowance for each channel. At 80% usage the worker writes a warning to the inbox. An SMS segment consumes one unit. Verification codes are exempt.
+
+A delivery marked unconfirmed may already have reached the provider. Check provider activity before retrying it. Browser push is available through the test tool. Provider callback receivers and application web push delivery are separate integration work.

@@ -12,7 +12,7 @@ from app.repositories.users import IncorrectPassword
 
 VALID_PAYLOAD = {
     "current_password": "oldpassword123",
-    "new_password": "newpassword456",
+    "new_password": "Newpassword456",
 }
 
 
@@ -97,7 +97,7 @@ def test_change_password_success(client, fake_user, fake_pool, monkeypatch):
     assert kwargs["user_id"] == fake_user
     assert kwargs["current_password"] == "oldpassword123"
     # The new password must be hashed before reaching the repository.
-    assert kwargs["new_password_hash"] != "newpassword456"
+    assert kwargs["new_password_hash"] != "Newpassword456"
 
 
 def test_change_password_logs_and_returns_generic_500_on_unexpected_error(

@@ -44,6 +44,7 @@ class OAuthFailure(Exception):
 class GoogleProfile(BaseModel):
     sub: str = Field(min_length=1, max_length=255)
     email: EmailStr
+    picture: str | None = None
     given_name: str = Field(default="", max_length=255)
     family_name: str = Field(default="", max_length=255)
     hd: str | None = Field(default=None, max_length=253)

@@ -58,6 +58,17 @@ services:
       SUGGESTION_KEY_SECRET: ${SUGGESTION_KEY_SECRET:-dev-suggestion-secret-change-me}
       DO_INFERENCE_KEY: ${DO_INFERENCE_KEY:-}
       DO_INFERENCE_MODEL: ${DO_INFERENCE_MODEL:-openai-gpt-oss-120b}
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-false}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-no-reply@example.com}
+      EMAIL_FROM_ACCOUNT: ${EMAIL_FROM_ACCOUNT:-}
+      EMAIL_FROM_ALERTS: ${EMAIL_FROM_ALERTS:-}
+      EMAIL_ALERT_STREAM: ${EMAIL_ALERT_STREAM:-}
+      AT_USERNAME: ${AT_USERNAME:-sandbox}
+      AT_API_KEY: ${AT_API_KEY:-}
     volumes:
       - ./app:/srv/app
     restart: unless-stopped
