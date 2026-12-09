@@ -6,6 +6,8 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import asyncpg
+
+from app.services.phone_contacts import SMSConsentRequired
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -307,6 +309,8 @@ async def duplicate_money_plan_endpoint(
             pool, user_id=user_id, plan_id=plan_id, inherit_name="name" not in payload.model_fields_set,
             **payload.model_dump(),
         )
+    except SMSConsentRequired as exc:
+        raise HTTPException(exc.status, str(exc)) from None
     except InvalidCopySelectionError:
         raise HTTPException(
             status_code=409, detail="Some selected entries or alerts have changed. Reopen the copy drawer and try again.",
@@ -351,6 +355,8 @@ async def update_money_plan_endpoint(
         plan = await update_money_plan(
             pool, user_id=user_id, plan_id=plan_id, changes=payload.model_dump(exclude_unset=True),
         )
+    except SMSConsentRequired as exc:
+        raise HTTPException(exc.status, str(exc)) from None
     except Exception as error:
         _check_plan_window_conflict(error)
         logger.exception("Unexpected error updating money plan %s", plan_id)

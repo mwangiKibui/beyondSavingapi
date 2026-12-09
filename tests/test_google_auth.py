@@ -267,12 +267,16 @@ async def test_repository_connects_verified_accounts_and_protects_unique_subject
             """,
             email,
         ) for email in (owner_email, other_email)]
-        profile = google_oauth.GoogleProfile(sub=subject, email=owner_email)
+        profile = google_oauth.GoogleProfile(sub=subject, email=owner_email, picture="https://lh3.googleusercontent.com/first")
         try:
             await connect_identity(pool, owner, 1, profile)
             await connect_identity(pool, owner, 1, profile)
             assert (await find_linked_account(pool, subject))["id"] == owner
-            assert await mark_linked_login(pool, subject, owner, 1)
+            from app.repositories.users import get_user_by_id
+            assert (await get_user_by_id(pool, owner))["picture_url"] == profile.picture
+            updated_picture = "https://lh3.googleusercontent.com/second"
+            assert await mark_linked_login(pool, subject, owner, 1, updated_picture)
+            assert (await get_user_by_id(pool, owner))["picture_url"] == updated_picture
             assert not await mark_linked_login(pool, subject, owner, 2)
             assert await pool.fetchval(
                 "SELECT last_login_at IS NOT NULL FROM user_identities WHERE provider_subject = $1", subject,

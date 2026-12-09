@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import asyncpg
 
 from app.repositories.money_plans import _copy_plan_entries
+from app.services.phone_contacts import sms_recipient
 
 logger = logging.getLogger(__name__)
 NAIROBI = ZoneInfo("Africa/Nairobi")
@@ -50,17 +51,19 @@ async def _repeat_plan(pool: asyncpg.Pool, plan_id: UUID, cutoff: datetime) -> N
             return
 
         starts_at, ends_at = next_plan_dates(source["period"], source["starts_at"], source["ends_at"])
+        sms_enabled = bool(await sms_recipient(conn, source["user_id"]))
         target = await conn.fetchval("""
             INSERT INTO money_plans (
                 user_id, name, period, starts_at, ends_at, currency, repeat_after_end, repeated_from_plan_id,
                 alert_category_ids, alert_templates, alert_threshold, alert_level_templates
             )
             SELECT user_id, name, period, $2, $3, currency, TRUE, id,
-                   alert_category_ids, alert_templates, alert_threshold, alert_level_templates
+                   alert_category_ids, CASE WHEN $4 THEN alert_templates ELSE alert_templates - 'sms' END,
+                   alert_threshold, CASE WHEN $4 THEN alert_level_templates ELSE alert_level_templates - 'sms' END
             FROM money_plans WHERE id = $1
             ON CONFLICT DO NOTHING
             RETURNING id
-        """, plan_id, starts_at, ends_at)
+        """, plan_id, starts_at, ends_at, sms_enabled)
         # An existing plan for the same window already covers this occurrence.
         if target is not None:
             await _copy_plan_entries(

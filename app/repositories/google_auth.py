@@ -17,16 +17,16 @@ async def find_linked_account(pool: asyncpg.Pool, subject: str) -> asyncpg.Recor
     )
 
 
-async def mark_linked_login(pool: asyncpg.Pool, subject: str, user_id: UUID, session_version: int) -> bool:
+async def mark_linked_login(pool: asyncpg.Pool, subject: str, user_id: UUID, session_version: int, picture: str | None = None) -> bool:
     return await pool.fetchval(
         """
-        UPDATE user_identities ui SET last_login_at = now()
+        UPDATE user_identities ui SET last_login_at = now(), picture_url = $4
         FROM users u
         WHERE u.id = ui.user_id AND u.id = $2 AND u.role = 'user' AND u.session_version = $3
           AND ui.provider = 'google' AND ui.provider_subject = $1 AND ui.unlinked_at IS NULL
         RETURNING true
         """,
-        subject, user_id, session_version,
+        subject, user_id, session_version, picture,
     ) is True
 
 
@@ -71,12 +71,12 @@ async def connect_identity(
 async def insert_google_identity(conn: asyncpg.Connection, user_id: UUID, profile: GoogleProfile) -> None:
     inserted = await conn.fetchval(
         """
-        INSERT INTO user_identities (user_id, provider, provider_subject, email_at_link, email_verified_at_link, hd)
-        VALUES ($1, 'google', $2, $3, true, $4)
+        INSERT INTO user_identities (user_id, provider, provider_subject, email_at_link, email_verified_at_link, hd, picture_url)
+        VALUES ($1, 'google', $2, $3, true, $4, $5)
         ON CONFLICT (provider, provider_subject) WHERE unlinked_at IS NULL DO NOTHING
         RETURNING id
         """,
-        user_id, profile.sub, profile.email, profile.hd,
+        user_id, profile.sub, profile.email, profile.hd, profile.picture,
     )
     if inserted is None:
         raise OAuthFailure("google_already_connected")

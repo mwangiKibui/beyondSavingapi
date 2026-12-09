@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     email_from_account: str = ""
     email_from_alerts: str = ""
     email_account_stream: str = ""
+    email_alert_stream: str = ""
     at_username: str = "sandbox"
     at_api_key: str = ""
     # Comma-separated list of origins allowed to call this API from a browser.

@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 
+from app.services.phone_contacts import require_sms
+
 from app.repositories.loans import get_loan_balances, get_loan_summary, get_overdraft_charges_by_loan
 from app.repositories.reports import ReportFilters, _group_by_transaction, fetch_report_rows
 from app.services.money_plan_actuals import plan_actuals, plan_entry_bucket
@@ -194,6 +196,8 @@ async def duplicate_money_plan(
                 entry_ids=entry_ids,
             )
             if alerts is not None:
+                if alerts["category_ids"] and alerts["levels"].get("sms"):
+                    await require_sms(conn, user_id)
                 await _copy_plan_alerts(conn, source, draft_id, alerts)
         plans = await list_money_plans(conn, user_id=user_id, status=None, plan_id=draft_id)
         return plans[0]
@@ -217,6 +221,9 @@ async def update_money_plan(
             return "not_found"
         if status == "archived":
             return "not_draft"
+        templates = changes.get("alert_level_templates", changes.get("alert_templates", {}))
+        if templates.get("sms"):
+            await require_sms(conn, user_id)
         if "currency" in changes and await conn.fetchval(
             """SELECT EXISTS (
                    SELECT 1 FROM money_plan_entries e JOIN loans_all l ON l.id = e.loan_id

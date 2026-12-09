@@ -26,11 +26,12 @@ async def _evaluate_plan_alerts(conn: asyncpg.Connection, *, user_id: UUID | Non
             SELECT {NAIROBI_TODAY} AS today
         ), active AS (
             SELECT p.id, p.user_id, p.name, p.currency, p.alert_category_ids,
-                   CASE WHEN p.alert_level_templates <> '{{}}'::jsonb THEN p.alert_level_templates -> 'app'
-                   WHEN p.alert_templates ? 'app' THEN jsonb_build_object(
-                       COALESCE(p.alert_threshold, GREATEST(50, LEAST(99, round(u.near_threshold * 100))))::text,
-                       p.alert_templates ->> 'app', '100', p.alert_templates ->> 'app', '101', p.alert_templates ->> 'app'
-                   ) END AS app_templates,
+                   CASE WHEN p.alert_level_templates <> '{{}}'::jsonb THEN p.alert_level_templates
+                        ELSE (SELECT jsonb_object_agg(channel, jsonb_build_object(
+                            COALESCE(p.alert_threshold, GREATEST(50, LEAST(99, round(u.near_threshold * 100))))::text,
+                            template, '100', template, '101', template))
+                            FROM jsonb_each_text(p.alert_templates) AS legacy(channel, template))
+                   END AS templates,
                    LEAST({plan_start_day("p.")}, (p.started_at AT TIME ZONE 'Africa/Nairobi')::date) AS first_day,
                    {plan_end_day("p.")} AS last_day, d.today
             FROM money_plans p JOIN users u ON u.id = p.user_id CROSS JOIN current_day d
@@ -59,22 +60,28 @@ async def _evaluate_plan_alerts(conn: asyncpg.Connection, *, user_id: UUID | Non
             GROUP BY p.id, a.category_id
         ), observed AS (
             SELECT p.id, p.user_id, COALESCE(p.name, 'your plan') AS plan_name, p.currency,
-                   l.category_id, l.category_id::text AS scope_key, c.name AS label, chosen.template,
+                   l.category_id, channel.scope_key, channel.name AS channel, c.name AS label, chosen.template,
                    p.first_day, p.last_day, p.today,
                    l.cap, COALESCE(a.spent, 0) AS spent, chosen.level,
                    previous.level AS previous_level, COALESCE(previous.over_cap, false) AS was_over_cap
             FROM active p JOIN planned l ON l.id = p.id
             LEFT JOIN actual a ON a.id = p.id AND a.category_id = l.category_id
             JOIN categories c ON c.id = l.category_id
-            LEFT JOIN money_plan_alert_levels previous ON previous.plan_id = p.id AND previous.scope_key = l.category_id::text
+            CROSS JOIN LATERAL (
+                SELECT key AS name, value AS levels,
+                       CASE WHEN key = 'app' THEN l.category_id::text
+                            ELSE key || ':' || l.category_id::text END AS scope_key
+                FROM jsonb_each(p.templates) WHERE key IN ('app', 'email', 'sms')
+            ) channel
+            LEFT JOIN money_plan_alert_levels previous ON previous.plan_id = p.id AND previous.scope_key = channel.scope_key
             LEFT JOIN LATERAL (
                 SELECT key::smallint AS level, value AS template
-                FROM jsonb_each_text(p.app_templates)
+                FROM jsonb_each_text(channel.levels)
                 WHERE CASE WHEN key = '101' THEN COALESCE(a.spent, 0) > l.cap
                            ELSE COALESCE(a.spent, 0) >= l.cap * key::numeric / 100 END
                 ORDER BY level DESC LIMIT 1
             ) chosen ON TRUE
-            WHERE p.app_templates IS NOT NULL
+
         ), recorded AS (
             INSERT INTO money_plan_alert_levels (plan_id, scope_key, level, over_cap)
             SELECT id, scope_key, GREATEST(level, previous_level), spent > cap FROM observed
@@ -103,7 +110,7 @@ async def _evaluate_plan_alerts(conn: asyncpg.Connection, *, user_id: UUID | Non
                    div(cap * (today - first_day + 1), NULLIF(spent, 0)) +
                    (mod(cap * (today - first_day + 1), NULLIF(spent, 0)) > 0)::integer AS days_to_cap
             FROM observed o
-            WHERE today > first_day AND today < last_day
+            WHERE channel = 'app' AND today > first_day AND today < last_day
               AND spent > 0 AND spent < cap AND level IS NULL AND previous_level IS NULL
         ), pace_candidates AS (
             SELECT p.*, first_day + LEAST(days_to_cap, last_day - first_day + 1)::integer - 1 AS projected_day
@@ -115,17 +122,27 @@ async def _evaluate_plan_alerts(conn: asyncpg.Connection, *, user_id: UUID | Non
             ON CONFLICT DO NOTHING
             RETURNING plan_id, category_id
         )
+        , channel_messages AS (
+            SELECT user_id, id, plan_name, channel, string_agg(message, E'\n\n' ORDER BY label) AS body,
+                   MAX(reached) FILTER (WHERE NOT was_over_cap OR spent > cap) AS reached
+            FROM messages GROUP BY user_id, id, plan_name, channel
+        ), inbox AS (
+            INSERT INTO notifications (user_id, money_plan_id, type, state, title, body)
+            SELECT user_id, id, 'money_plan_alert',
+                   CASE MAX(reached) WHEN 101 THEN 'over' WHEN 100 THEN 'at'
+                        ELSE CASE WHEN MAX(reached) IS NOT NULL THEN 'near' END END,
+                   'Spending update for ' || plan_name,
+                   (array_agg(body ORDER BY CASE channel WHEN 'app' THEN 1 WHEN 'email' THEN 2 ELSE 3 END))[1]
+            FROM channel_messages GROUP BY user_id, id, plan_name
+            RETURNING id, user_id, money_plan_id
+        ), queued AS (
+            INSERT INTO message_deliveries (notification_id, user_id, channel, body)
+            SELECT n.id, n.user_id, m.channel, m.body
+            FROM inbox n JOIN channel_messages m ON m.id = n.money_plan_id
+            WHERE m.channel IN ('email', 'sms')
+            ON CONFLICT (notification_id, channel) DO NOTHING
+        )
         INSERT INTO notifications (user_id, money_plan_id, type, state, title, body)
-        SELECT user_id, id, 'money_plan_alert',
-               CASE MAX(reached) FILTER (WHERE NOT was_over_cap OR spent > cap)
-                   WHEN 101 THEN 'over' WHEN 100 THEN 'at' ELSE
-                       CASE WHEN bool_and(was_over_cap AND spent <= cap) THEN NULL ELSE 'near' END END,
-               'Spending update for ' || plan_name,
-               string_agg(message, E'\n\n' ORDER BY label)
-        FROM messages GROUP BY user_id, id, plan_name
-
-        UNION ALL
-
         SELECT p.user_id, p.id, 'money_plan_alert', NULL,
                'Spending pace for ' || p.plan_name,
                string_agg(

@@ -4,9 +4,14 @@ from uuid import UUID
 
 import asyncpg
 import bcrypt
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
+from PIL import Image
+from starlette.concurrency import run_in_threadpool
+
+from app.services.profile_picture import profile_thumbnail
+from app.api.auth import NewPassword
 from app.core.db import get_pool
 from app.core.errors import GENERIC_ERROR_MESSAGE
 from app.core.security import AuthContext, get_auth_context, get_current_user_id
@@ -17,6 +22,7 @@ from app.repositories.users import (
     update_user_password,
     update_user_preferences,
     update_user_profile,
+    save_profile_picture,
 )
 
 logger = logging.getLogger(__name__)
@@ -31,6 +37,7 @@ class ImpersonationInfo(BaseModel):
 
 
 class UserProfileResponse(BaseModel):
+    picture_url: str | None = None
     id: UUID
     email: str
     first_name: str
@@ -53,13 +60,14 @@ class UpdateProfileRequest(BaseModel):
     first_name: str = Field(min_length=1)
     last_name: str = Field(min_length=1)
     email: EmailStr
+    default_currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
 
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1)
     # Same length bounds as signup/reset - required, and capped at
     # bcrypt's 72-byte limit.
-    new_password: str = Field(min_length=8, max_length=72)
+    new_password: NewPassword
 
 
 class ChangePasswordResponse(BaseModel):
@@ -138,6 +146,7 @@ async def update_profile(
             first_name=payload.first_name,
             last_name=payload.last_name,
             email=payload.email,
+            **({"default_currency": payload.default_currency} if payload.default_currency else {}),
         )
         if user is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
@@ -218,3 +227,24 @@ async def update_preferences(
         ) from None
 
     return user
+
+
+@router.put("/me/picture")
+async def upload_picture(file: UploadFile, user_id: UUID = Depends(get_current_user_id), pool=Depends(get_pool)):
+    _require_pool(pool)
+    limit = 5 * 1024 * 1024
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(413, "Choose an image smaller than 5 MB.")
+    try:
+        picture = await run_in_threadpool(profile_thumbnail, data)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        raise HTTPException(422, "Choose a valid JPG, PNG or WebP image up to 20 megapixels.") from None
+    await save_profile_picture(pool, user_id, picture)
+    return {"picture_url": picture}
+
+
+@router.delete("/me/picture", status_code=204)
+async def remove_picture(user_id: UUID = Depends(get_current_user_id), pool=Depends(get_pool)):
+    _require_pool(pool)
+    await save_profile_picture(pool, user_id, "")
