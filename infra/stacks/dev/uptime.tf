@@ -24,6 +24,6 @@ resource "digitalocean_uptime_alert" "test" {
   type     = "down"
   period   = "5m"
   notifications {
-    email = ["kkibui@centrail.online"]
+    email = ["info@kinneton.com"]
   }
 }

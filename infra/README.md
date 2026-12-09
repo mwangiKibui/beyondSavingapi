@@ -58,6 +58,6 @@ The test queue uses redis:7-alpine on the Droplet with the network alias redis, 
 
 ## External uptime monitoring
 
-The dev Terraform stack supports independent public HTTPS checks for the login page and API readiness. Set `test_uptime_targets` to the approved subset of `["login", "api"]` in the dev stack's tfvars. Review the Terraform plan before applying. Deploy the readiness endpoint first. DigitalOcean probes from outside the Droplet and alerts kkibui@centrail.online after five minutes down.
+The dev Terraform stack supports independent public HTTPS checks for the login page and API readiness. Set `test_uptime_targets` to the approved subset of `["login", "api"]` in the dev stack's tfvars. Review the Terraform plan before applying. Deploy the readiness endpoint first. DigitalOcean probes from outside the Droplet and alerts info@kinneton.com after five minutes down.
 
 Use `curl -fsS https://test.centrail.online/api/backend/ready` to check the same database, Redis and Spaces signals locally. The endpoint returns HTTP 503 when any dependency is unreachable. Inspect the JSON response and the API logs to identify the failing dependency. For a login-only failure check the frontend and Caddy. Use the DigitalOcean Uptime dashboard to verify external observations.
