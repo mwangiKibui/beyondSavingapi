@@ -74,12 +74,14 @@ def url(plan_id=FREE_ID, key="statement_imports_per_day"):
 
 def test_requires_login(client, pool):
     assert client.get("/admin/plans").status_code == 401
+    assert client.get("/admin/pricing-features").status_code == 401
 
 
 def test_non_admin_is_forbidden(client, pool, monkeypatch, repo):
     as_role(monkeypatch, "user")
     try:
         assert client.get("/admin/plans").status_code == 403
+        assert client.get("/admin/pricing-features").status_code == 403
         assert client.patch(url(), json={"value": 5}).status_code == 403
     finally:
         app.dependency_overrides.pop(get_current_user_id, None)
@@ -93,6 +95,14 @@ def test_lists_plans_with_limits(client, admin, repo):
     r = client.get("/admin/plans")
     assert r.status_code == 200
     assert r.json() == [{**FREE, "id": str(FREE_ID)}]
+
+
+def test_lists_the_available_product_features(client, admin):
+    response = client.get("/admin/pricing-features")
+    assert response.status_code == 200
+    assert {feature["key"] for feature in response.json()} == {
+        "accounts", "transactions", "uploads", "planner", "loans", "reports", "notifications",
+    }
 
 
 def test_list_error_is_generic(client, admin, repo):
@@ -207,12 +217,13 @@ async def test_pricing_plan_lifecycle_on_postgresql():
                 "name": "Feature pack", "key": f"feature_{user_id.hex}", "status": "published",
                 "pricing_model": "per_feature", "monthly_price_minor": None, "yearly_price_minor": None,
                 "monthly_sms": 0, "monthly_email": 0,
-                "pricing_items": [{"key": "exports", "name": "Exports", "monthly_price_minor": 5000,
+                "pricing_items": [{"key": "planner", "name": "Untrusted name", "monthly_price_minor": 5000,
                     "yearly_price_minor": 50000, "unit_label": None, "unit_price_minor": None}],
             }
             feature = await client.post("/admin/plans", json=feature_payload)
             assert feature.status_code == 201, feature.text
             assert feature.json()["pricing_model"] == "per_feature"
+            assert feature.json()["pricing_items"][0]["name"] == "Planner"
             assert feature.json()["pricing_items"][0]["monthly_price_minor"] == 5000
             feature_id = feature.json()["id"]
             feature_payload.pop("key")
@@ -221,7 +232,7 @@ async def test_pricing_plan_lifecycle_on_postgresql():
             assert updated_feature.status_code == 200, updated_feature.text
             assert updated_feature.json()["pricing_items"][0]["monthly_price_minor"] == 6000
             feature_prices = await conn.fetch(
-                "SELECT billing_interval, amount_minor, retired_at FROM plan_prices WHERE plan_id = $1 AND item_key = 'exports' ORDER BY amount_minor",
+                "SELECT billing_interval, amount_minor, retired_at FROM plan_prices WHERE plan_id = $1 AND item_key = 'planner' ORDER BY amount_minor",
                 feature_id,
             )
             assert [(p["amount_minor"], p["retired_at"] is None) for p in feature_prices] == [
@@ -248,7 +259,7 @@ async def test_pricing_plan_lifecycle_on_postgresql():
 
 
 @pytest.mark.parametrize("pricing_model,items", [
-    ("per_feature", [{"key": "exports", "name": "Exports", "monthly_price_minor": 500,
+    ("per_feature", [{"key": "planner", "name": "User supplied label", "monthly_price_minor": 500,
                        "yearly_price_minor": 5000, "unit_label": None, "unit_price_minor": None}]),
     ("usage_based", [{"key": "sms", "name": "SMS", "monthly_price_minor": None,
                       "yearly_price_minor": None, "unit_label": "message", "unit_price_minor": 2}]),
@@ -276,11 +287,13 @@ def test_published_non_subscription_plan_requires_pricing_items(client, admin, m
     response = client.post("/admin/plans", json=payload)
     assert response.status_code == 201, response.text
     assert response.json()["pricing_model"] == pricing_model
-    assert mock_save.await_args.kwargs["pricing_items"] == items
+    assert mock_save.await_args.kwargs["pricing_items"][0]["key"] == items[0]["key"]
+    if pricing_model == "per_feature":
+        assert mock_save.await_args.kwargs["pricing_items"][0]["name"] == "Planner"
 
 
 @pytest.mark.parametrize("pricing_model,items", [
-    ("per_feature", [{"key": "exports", "name": "Exports", "monthly_price_minor": None,
+    ("per_feature", [{"key": "planner", "name": "Planner", "monthly_price_minor": None,
                        "yearly_price_minor": None, "unit_label": None, "unit_price_minor": None}]),
     ("usage_based", [{"key": "sms", "name": "SMS", "monthly_price_minor": None,
                       "yearly_price_minor": None, "unit_label": "message", "unit_price_minor": None}]),
@@ -303,4 +316,19 @@ def test_published_non_subscription_plan_requires_complete_item_prices(client, a
                "monthly_email": 0}
     response = client.post("/admin/plans", json=payload)
     assert response.status_code == 422
+    mock_create.assert_not_called()
+
+
+def test_per_feature_pricing_rejects_a_feature_outside_the_catalog(client, admin, monkeypatch, pool):
+    mock_create = AsyncMock()
+    monkeypatch.setattr(f"{API}.create_pricing_plan", mock_create)
+    response = client.post("/admin/plans", json={
+        "name": "Custom", "key": f"custom_{uuid4().hex}", "status": "published",
+        "pricing_model": "per_feature", "monthly_price_minor": None, "yearly_price_minor": None,
+        "monthly_sms": 0, "monthly_email": 0,
+        "pricing_items": [{"key": "made_up", "name": "Made up", "monthly_price_minor": 100,
+            "yearly_price_minor": None, "unit_label": None, "unit_price_minor": None}],
+    })
+    assert response.status_code == 422
+    assert "available feature list" in response.json()["detail"]
     mock_create.assert_not_called()
