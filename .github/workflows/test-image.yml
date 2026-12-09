@@ -1,0 +1,27 @@
+name: Test environment image
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  image:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: test
+    env:
+      REGISTRY: ${{ vars.DO_REGISTRY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build API and worker image
+        run: |
+          test -n "$REGISTRY"
+          docker build -t "registry.digitalocean.com/$REGISTRY/centrail-api:$GITHUB_SHA" .
+      - name: Publish to DigitalOcean Container Registry
+        env:
+          DO_TOKEN: ${{ secrets.DO_REGISTRY_TOKEN }}
+        run: |
+          set -eu
+          test -n "$DO_TOKEN"
+          printf '%s' "$DO_TOKEN" | docker login registry.digitalocean.com -u "$DO_TOKEN" --password-stdin
+          trap 'docker logout registry.digitalocean.com' EXIT
+          docker push "registry.digitalocean.com/$REGISTRY/centrail-api:$GITHUB_SHA"

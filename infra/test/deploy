@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -gt 1 || ${1:-} == -* ]]; then
+  echo "Usage: infra/test/deploy [USER@TEST_HOST]" >&2
+  exit 2
+fi
+cd "$(dirname "$0")/../.."
+host=${1:-$(./infra/tf dev output -raw test_ssh_target)}
+ssh "$host" "cloud-init status --wait >/dev/null"
+revision=$(git rev-parse --verify HEAD)
+image="centrail-api:$revision"
+# Send only tracked build inputs, pinned to one commit even if HEAD moves.
+git archive "$revision" Dockerfile requirements.txt app |
+  ssh "$host" "set -eu; test -r /etc/centrail/test.env; docker compose version >/dev/null; docker build -t '$image' -"
+
+# Keep a stable Compose project name across releases.
+ssh "$host" "set -eu; umask 077; mkdir -p ~/centrail-test; cd ~/centrail-test; temp=\$(mktemp); trap 'rm -f \"\$temp\"' EXIT; cat > \"\$temp\"; export CENTRAIL_IMAGE='$image' CENTRAIL_ENV_FILE=/etc/centrail/test.env; docker compose -p centrail-test -f \"\$temp\" config -q; cp \"\$temp\" compose.yml; docker compose -p centrail-test up -d --pull never --wait" < infra/test/compose.yml
+
+ssh "$host" 'cd ~/centrail-test && CENTRAIL_IMAGE='"$image"' docker compose -p centrail-test exec -T api python -' <<'PY'
+import json
+import time
+from urllib.error import URLError
+from urllib.request import urlopen
+
+for attempt in range(15):
+    try:
+        with urlopen("http://127.0.0.1:8000/health", timeout=5) as response:
+            health = json.load(response)
+        if all(health.get(key) == "ok" for key in ("db", "redis", "storage")):
+            print("API ready. Database, Redis and Spaces checks passed.")
+            break
+        status = {key: health.get(key) for key in ("db", "redis", "storage")}
+    except (URLError, TimeoutError) as error:
+        status = str(error)
+    if attempt == 14:
+        raise SystemExit(f"Deployment health checks failed: {status}")
+    time.sleep(2)
+PY

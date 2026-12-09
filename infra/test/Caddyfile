@@ -1,0 +1,3 @@
+test.centrail.online {
+    reverse_proxy ui:3000
+}

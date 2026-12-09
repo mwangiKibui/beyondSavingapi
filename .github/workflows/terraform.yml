@@ -1,0 +1,20 @@
+name: Validate Terraform
+on:
+  pull_request:
+    paths: ['infra/**', '.github/workflows/terraform.yml']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        stack: [bootstrap, stacks/dev, stacks/prod]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.2
+      - run: terraform fmt -check -recursive infra
+      - run: terraform init -backend=false && terraform validate
+        working-directory: infra/${{ matrix.stack }}
