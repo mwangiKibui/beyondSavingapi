@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+host=${1:-$(./infra/tf dev output -raw test_ssh_target)}
+ui=${CENTRAIL_UI_REPO:-../beyondSavingUI}
+revision=$(git -C "$ui" rev-parse --verify HEAD)
+release="centrail-build/ui-$revision"
+ssh "$host" "mkdir -p '$release' centrail-web"
+git -C "$ui" archive "$revision" | ssh "$host" "tar -xf - -C '$release'"
+ssh "$host" "cd '$release' && docker build -f - -t centrail-ui:$revision ." < infra/test/ui.Dockerfile
+scp infra/test/web.yml infra/test/Caddyfile "$host:centrail-web/"
+ssh "$host" "cd centrail-web && printf '%s\n' CENTRAIL_UI_IMAGE=centrail-ui:$revision > .env && docker compose -f web.yml up -d --wait"

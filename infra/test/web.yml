@@ -1,0 +1,21 @@
+services:
+  ui:
+    image: ${CENTRAIL_UI_IMAGE:?Set the built frontend image tag}
+    restart: unless-stopped
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+volumes:
+  caddy_data:
+  caddy_config:
+networks:
+  default:
+    external: true
+    name: centrail-test_default

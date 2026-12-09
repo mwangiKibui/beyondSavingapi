@@ -16,3 +16,10 @@ __pycache__/
 venv/
 *.egg-info/
 .pip-cache/
+
+.terraform/
+*.tfstate*
+*.tfplan
+*.auto.tfvars
+*.tfvars
+!infra/stacks/*/terraform.tfvars

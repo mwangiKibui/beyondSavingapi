@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -eu
+umask 077
+root=$(cd "$(dirname "$0")" && pwd)
+case "${1:-}" in dev|prod|bootstrap) stage=$1;; *) exit 2;; esac
+shift
+case "${1:-}" in plan|apply|output|import) ;; *) exit 2;; esac
+source "${DO_ENV_FILE:-$HOME/.config/beyondsaving/do.env}"
+export SPACES_ACCESS_KEY_ID=${SPACES_ACCESS_KEY_ID:-$AWS_ACCESS_KEY_ID}
+export SPACES_SECRET_ACCESS_KEY=${SPACES_SECRET_ACCESS_KEY:-$AWS_SECRET_ACCESS_KEY}
+if [[ $stage == bootstrap ]]; then
+  cd "$root/bootstrap"
+  terraform init >&2
+else
+  cd "$root/stacks/$stage"
+  terraform init -backend-config="bucket=${TF_VAR_state_bucket:?}" -backend-config="key=api/$stage/terraform.tfstate" -backend-config="endpoints={s3=\"https://${STATE_REGION:-${TF_VAR_region:?}}.digitaloceanspaces.com\"}" >&2
+fi
+exec terraform "$@"

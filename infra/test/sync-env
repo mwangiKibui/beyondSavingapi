@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+file=${CENTRAIL_LOCAL_TEST_ENV:-"$HOME/.config/beyondsaving/test.env"}
+if [[ ! -s "$file" ]]; then
+  echo "Missing test environment file: $file" >&2
+  exit 1
+fi
+target=${1:-$(./infra/tf dev output -raw test_ssh_target)}
+ssh "$target" 'set -eu; umask 077; cd /etc/centrail; tmp=$(mktemp .test.env.XXXXXX); trap "rm -f $tmp" EXIT; cat > "$tmp"; mv "$tmp" test.env' < "$file"
