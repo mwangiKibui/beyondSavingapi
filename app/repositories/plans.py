@@ -4,6 +4,8 @@ limits are checked against. Every query takes a pool or a connection."""
 from datetime import datetime
 from uuid import UUID
 
+from app.services.pricing_features import PRICING_FEATURE_BY_KEY
+
 
 async def get_plan_limit(conn, *, user_id: UUID, key: str) -> int | None:
     """The user's plan's value for a limit. None = unlimited: a NULL value,
@@ -70,7 +72,7 @@ async def list_plans_with_limits(conn, *, plan_id: UUID | None = None) -> list[d
         plan = plans.get(r["id"])
         if plan is None:
             plan = {key: r[key] for key in r.keys() if key not in ("limit_key", "value")}
-            plan.update(monthly_price_minor=None, yearly_price_minor=None, pricing_items=[])
+            plan.update(monthly_price_minor=None, yearly_price_minor=None, features=[], pricing_items=[])
             plan["limits"] = []
             plans[r["id"]] = plan
         if r["limit_key"] is not None:
@@ -102,6 +104,14 @@ async def list_plans_with_limits(conn, *, plan_id: UUID | None = None) -> list[d
                 item[field] = price["amount_minor"]
         for plan_id, items in items_by_plan.items():
             plans[plan_id]["pricing_items"] = sorted(items.values(), key=lambda item: (item["name"].casefold(), item["key"]))
+        feature_rows = await conn.fetch(
+            "SELECT plan_id, feature_key FROM plan_features WHERE plan_id = ANY($1::uuid[]) ORDER BY feature_key",
+            list(plans),
+        )
+        for row in feature_rows:
+            feature = PRICING_FEATURE_BY_KEY.get(row["feature_key"])
+            if feature:
+                plans[row["plan_id"]]["features"].append(feature)
     return list(plans.values())
 
 
@@ -143,8 +153,13 @@ async def lock_pricing_plan(conn, *, plan_id: UUID) -> str | None:
 
 async def save_pricing_plan(
     conn, *, plan_id: UUID, name: str, status: str, pricing_model: str, monthly_sms: int, monthly_email: int,
-    monthly_price_minor: int | None, yearly_price_minor: int | None, pricing_items: list[dict],
+    monthly_price_minor: int | None, yearly_price_minor: int | None, feature_keys: list[str], pricing_items: list[dict],
 ) -> dict:
+    if status == "published":
+        await conn.execute(
+            "UPDATE plans SET status = 'archived' WHERE status = 'published' AND id <> $1",
+            plan_id,
+        )
     await conn.execute(
         "UPDATE plans SET name = $2, status = $3, pricing_model = $4, monthly_sms = $5, monthly_email = $6 WHERE id = $1",
         plan_id, name, status, pricing_model, monthly_sms, monthly_email,
@@ -155,13 +170,6 @@ async def save_pricing_plan(
             if amount is not None:
                 requested[(None, interval)] = {"item_key": None, "item_name": None, "unit_label": None,
                                                "billing_interval": interval, "amount_minor": amount}
-    elif pricing_model == "per_feature":
-        for item in pricing_items:
-            for interval in ("month", "year"):
-                amount = item["monthly_price_minor"] if interval == "month" else item["yearly_price_minor"]
-                if amount is not None:
-                    requested[(item["key"], interval)] = {"item_key": item["key"], "item_name": item["name"],
-                        "unit_label": None, "billing_interval": interval, "amount_minor": amount}
     else:
         for item in pricing_items:
             requested[(item["key"], None)] = {"item_key": item["key"], "item_name": item["name"],
@@ -189,5 +197,11 @@ async def save_pricing_plan(
                 plan_id, price["item_key"], price["item_name"], price["unit_label"],
                 price["billing_interval"], price["amount_minor"],
             )
+    await conn.execute("DELETE FROM plan_features WHERE plan_id = $1", plan_id)
+    if feature_keys:
+        await conn.executemany(
+            "INSERT INTO plan_features (plan_id, feature_key) VALUES ($1, $2)",
+            [(plan_id, feature_key) for feature_key in feature_keys],
+        )
     plans = await list_plans_with_limits(conn, plan_id=plan_id)
     return plans[0]

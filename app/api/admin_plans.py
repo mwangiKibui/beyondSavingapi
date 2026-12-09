@@ -36,7 +36,7 @@ class PlanLimit(BaseModel):
 
 
 PlanStatus = Literal["draft", "published", "archived"]
-PricingModel = Literal["subscription", "per_feature", "usage_based"]
+PricingModel = Literal["subscription", "usage_based"]
 PlanName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
 MessageAllowance = Annotated[StrictInt, Field(ge=0, le=2_147_483_647)]
 Price = Annotated[StrictInt, Field(gt=0, le=2_147_483_647)]
@@ -50,6 +50,7 @@ class PricingPlanRequest(BaseModel):
     yearly_price_minor: Price | None
     monthly_sms: MessageAllowance
     monthly_email: MessageAllowance
+    feature_keys: list[Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$", max_length=60)]] = Field(default_factory=list, max_length=50)
     pricing_items: list["PricingItemRequest"] = Field(default_factory=list, max_length=50)
 
 
@@ -91,6 +92,7 @@ class PlanResponse(BaseModel):
     yearly_price_minor: int | None = None
     monthly_sms: int = 0
     monthly_email: int = 0
+    features: list[PricingFeatureResponse] = Field(default_factory=list)
     pricing_items: list[PricingItemResponse] = Field(default_factory=list)
 
 
@@ -116,22 +118,16 @@ async def list_plans_endpoint(
 
 
 def _validate_pricing(key: str, pricing: PricingPlanRequest) -> None:
+    if len(set(pricing.feature_keys)) != len(pricing.feature_keys):
+        raise HTTPException(422, "Included features must be unique")
+    if any(feature_key not in PRICING_FEATURE_BY_KEY for feature_key in pricing.feature_keys):
+        raise HTTPException(422, "Choose included features from the available feature list")
     if len({item.key for item in pricing.pricing_items}) != len(pricing.pricing_items):
         raise HTTPException(422, "Pricing item keys must be unique")
     if pricing.pricing_model == "subscription":
         if pricing.pricing_items:
             raise HTTPException(422, "Subscription plans use the plan's monthly or yearly price")
         has_price = pricing.monthly_price_minor is not None or pricing.yearly_price_minor is not None
-    elif pricing.pricing_model == "per_feature":
-        if any(item.key not in PRICING_FEATURE_BY_KEY for item in pricing.pricing_items):
-            raise HTTPException(422, "Choose a feature from the available feature list")
-        if pricing.monthly_price_minor is not None or pricing.yearly_price_minor is not None:
-            raise HTTPException(422, "Per-feature plans set prices on each feature")
-        if any(item.unit_label is not None or item.unit_price_minor is not None for item in pricing.pricing_items):
-            raise HTTPException(422, "Per-feature items cannot have a usage unit rate")
-        if any(item.monthly_price_minor is None and item.yearly_price_minor is None for item in pricing.pricing_items):
-            raise HTTPException(422, "Set a monthly or yearly price for each feature")
-        has_price = bool(pricing.pricing_items)
     else:
         if pricing.monthly_price_minor is not None or pricing.yearly_price_minor is not None:
             raise HTTPException(422, "Usage-based plans set a rate for each usage item")
@@ -141,18 +137,14 @@ def _validate_pricing(key: str, pricing: PricingPlanRequest) -> None:
             raise HTTPException(422, "Enter a name, unit, and price for each usage item")
         has_price = bool(pricing.pricing_items)
     if key == "free":
-        if has_price or pricing.status != "published" or pricing.pricing_model != "subscription":
-            raise HTTPException(422, "The default Free plan must stay published and free")
+        if has_price or pricing.pricing_model != "subscription":
+            raise HTTPException(422, "The default Free plan must stay free")
     elif pricing.status == "published" and not has_price:
         raise HTTPException(422, "Set a monthly or yearly price before publishing")
 
 
 def _pricing_dump(pricing: PricingPlanRequest, *, exclude: set[str] | None = None) -> dict:
-    data = pricing.model_dump(exclude=exclude)
-    if pricing.pricing_model == "per_feature":
-        for item in data["pricing_items"]:
-            item["name"] = PRICING_FEATURE_BY_KEY[item["key"]]["label"]
-    return data
+    return pricing.model_dump(exclude=exclude)
 
 
 @router.get("/pricing-features", response_model=list[PricingFeatureResponse])
@@ -175,7 +167,9 @@ async def create_pricing_plan_endpoint(
         async with pool.acquire() as conn, conn.transaction():
             plan_id = await create_pricing_plan(conn, key=body.key, name=body.name, limit_keys=LIMIT_KEYS)
             return await save_pricing_plan(conn, plan_id=plan_id, **_pricing_dump(body, exclude={"key"}))
-    except asyncpg.UniqueViolationError:
+    except asyncpg.UniqueViolationError as exc:
+        if exc.constraint_name == "plans_single_published":
+            raise HTTPException(409, "Another plan was published at the same time. Refresh and try again.") from None
         raise HTTPException(409, "That plan key is already in use") from None
     except Exception:
         raise _server_error("creating a pricing plan", admin_id) from None
@@ -197,6 +191,8 @@ async def update_pricing_plan_endpoint(
             return await save_pricing_plan(conn, plan_id=plan_id, **_pricing_dump(body))
     except HTTPException:
         raise
+    except asyncpg.UniqueViolationError:
+        raise HTTPException(409, "Another plan was published at the same time. Refresh and try again.") from None
     except Exception:
         raise _server_error(f"updating pricing plan {plan_id}", admin_id) from None
 
