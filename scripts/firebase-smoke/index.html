@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Centrail browser push test</title>
+<main>
+  <h1>Centrail browser push test</h1>
+  <form id="setup">
+    <p><label for="config">Firebase web app configuration (JSON)</label><br>
+      <textarea id="config" rows="9" cols="54" required></textarea></p>
+    <p><label for="vapid">Public web push key</label><br>
+      <input id="vapid" size="54" required></p>
+    <button type="submit">Enable test notifications</button>
+  </form>
+  <p id="status" role="status"></p>
+  <p id="token-field" hidden>
+    <label for="token">Test registration token</label><br>
+    <textarea id="token" rows="4" cols="54" readonly></textarea><br>
+    <button id="reset" type="button">Remove test subscription</button>
+  </p>
+</main>
+<script type="module" src="./setup.js"></script>
+</html>

@@ -178,6 +178,12 @@ Use **Admin → Institutions** to add, update, retire or restore providers.
 The [Kenya institution directory runbook](docs/institution-directory-runbook.md)
 covers official sources, the annual refresh and the admin unlisted-names endpoint.
 
+## Notification providers
+
+The [notification provider runbook](docs/notification-provider-runbook.md)
+covers dev and production setup for Postmark email, Africa's Talking SMS,
+and Firebase browser push, including the single-message test tools.
+
 ## Password reset email
 
 With Docker Compose running, request a reset for a local user and open the
