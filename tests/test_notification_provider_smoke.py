@@ -8,7 +8,7 @@ from scripts import check_notification_provider as check
 
 
 def sms_settings(username="sandbox", key="test-sandbox-key"):
-    return SimpleNamespace(at_username=username, at_api_key=key, at_sender_id="CENTRAIL")
+    return SimpleNamespace(at_username=username, at_api_key=key)
 
 
 @pytest.mark.parametrize("code", [100, 101, 102])

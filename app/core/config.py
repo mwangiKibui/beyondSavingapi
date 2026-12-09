@@ -50,7 +50,6 @@ class Settings(BaseSettings):
     email_account_stream: str = ""
     at_username: str = "sandbox"
     at_api_key: str = ""
-    at_sender_id: str = ""
     # Comma-separated list of origins allowed to call this API from a browser.
     cors_origins: str = "http://localhost:3000"
     # ab-314: DigitalOcean Serverless Inference for the AI layout proposer.

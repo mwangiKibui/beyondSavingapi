@@ -12,9 +12,9 @@ Use separate development and production resources. Keep provider secrets in the 
 
 ## Africa's Talking SMS
 
-1. Use the **Sandbox** app in development. Create a sandbox API key and set `AT_USERNAME=sandbox` and `AT_API_KEY` in the local API environment. Leave `AT_SENDER_ID` empty for this test. Open the simulator and register a test number in international format. [Sandbox guide](https://help.africastalking.com/en/articles/1170660-how-do-i-get-started-on-the-africa-s-talking-sandbox)
+1. Use the **Sandbox** app in development. Create a sandbox API key and set `AT_USERNAME=sandbox` and `AT_API_KEY` in the local API environment. Open the simulator and register a test number in international format. [Sandbox guide](https://help.africastalking.com/en/articles/1170660-how-do-i-get-started-on-the-africa-s-talking-sandbox)
 2. Run `python -m scripts.check_notification_provider sms +254700000001`, replacing the example with the number registered in the simulator. Confirm the SMS appears in the simulator. Sandbox messages go to the simulator. [Sandbox and live environments](https://help.africastalking.com/en/articles/2189460-what-are-the-sandbox-and-the-live-environments)
-3. Create a separate live app for production. In its dashboard, start the Sender ID application for Safaricom and Airtel. Collect the business and brand documents the provider requests. Record the submission date and verify the current fee in the provider dashboard before submitting. Set the production `AT_USERNAME` and `AT_API_KEY` to the live app credentials. Set `AT_SENDER_ID` after approval. [Kenya sender ID setup](https://help.africastalking.com/en/articles/407085-how-do-i-set-up-my-sender-id-in-kenya-or-uganda)
+3. Create a separate live app for production. Set `AT_USERNAME` and `AT_API_KEY` to its credentials. Confirm with Africa's Talking that its shared sender is available for the live app before testing production delivery.
 4. Once the delivery-report receiver is deployed, register its HTTPS URL. Confirm the provider's callback IP ranges before configuring the reverse proxy allowlist. Set the live wallet top-up process and low-balance alert recipient in the provider dashboard. Verify a callback reports delivery for an approved test send. [Delivery report statuses](https://help.africastalking.com/en/articles/16150386-messaging-error-codes)
 
 ## Firebase browser push
@@ -29,7 +29,7 @@ Use separate development and production resources. Keep provider secrets in the 
 | Channel | Record the result |
 | --- | --- |
 | Email | Dev submission in Postmark Activity and inbox receipt when using a sending server |
-| SMS | Simulator receipt and live sender ID application submission date |
+| SMS | Simulator receipt |
 | Browser push | Dev test notification displayed on the opted-in browser |
 | Callbacks | Reachable HTTPS receivers and verified provider test events |
 
