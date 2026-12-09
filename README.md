@@ -250,3 +250,19 @@ stored.
 
 The automated tests use a local signing key and a mocked Google token endpoint.
 They do not require Google credentials.
+
+### Google Cloud setup for Centrail
+
+1. In Google Auth Platform, open **Branding** for the Centrail project. Set the app name, Centrail logo, support email and developer contacts. Use the published Centrail homepage, terms and privacy URLs. Add `centrail.online` to the authorized domains and verify ownership in Search Console using an account associated with the project.
+2. Under **Audience**, choose **External**. Add the testers while the project is in Testing. Under **Data Access**, request only `openid email profile`, the scopes sent by the API. Review the branding verification and publishing status separately before making the app available to the public.
+3. Under **Clients**, create a Web application client for each environment. Register its exact redirect URI from the table below. For a different local UI port, use that port consistently in the client, frontend origin and callback. The existing test deployment was verified using the locally tested credentials.
+4. Set `FRONTEND_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REDIRECT_URI` in the environment-specific application configuration. For the test Droplet, edit the private `~/.config/beyondsaving/test.env`, sync it and recreate the services using the [deployment runbook](infra/README.md). Store production values in the production secret store when provisioning it. Configure the Postmark SMTP credentials, sender and account message stream there too for confirmation and password-reset emails.
+5. Open the public login page in a private browser window, choose **Continue with Google**, and complete the flow through the dashboard. If the button is missing, check `/api/backend/auth/google/availability`. For a redirect mismatch, compare the browser-facing scheme, hostname, port and full callback path against the registered Google client.
+
+| Environment | Authorized redirect URI |
+|---|---|
+| Local, default UI port | `http://localhost:3000/api/backend/auth/google/callback` |
+| Test | `https://test.centrail.online/api/backend/auth/google/callback` |
+| Production | Use the final HTTPS frontend origin followed by `/api/backend/auth/google/callback`. |
+
+The test sign-in, password setup and dashboard flow was verified on December 10, 2026. Google brand-verification submission date, approval date and current status are **unconfirmed**. Record them from the Cloud console or Google’s verification email when available. [Google OAuth branding](https://support.google.com/cloud/answer/10311615) · [Google web application OAuth setup](https://developers.google.com/identity/protocols/oauth2/web-server).
